@@ -3,6 +3,13 @@
 What each release brings, in plain terms. Versions match the ones published on the
 [Chrome Web Store](https://chromewebstore.google.com/detail/lcbedgoeigfomodfdiepidklaoplonii).
 
+## 1.2.5 - 2026-12-15
+
+- **Players that play a short clip first.** A player that plays a short clip to unlock sound
+  before its real media keeps its sound, and uses capture mode where its media cannot be
+  adjusted in the page. Clips shorter than 1.5 seconds that do not loop are not adjusted in the
+  page.
+
 ## 1.2.4 - 2026-11-23
 
 - **Pages with frames that load late.** Many pages hold a frame that loads only once you scroll

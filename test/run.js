@@ -29,10 +29,11 @@ const CHROME = (() => {
 })();
 
 // ---- tone.wav: 2s 440Hz sine, mono 16-bit 44.1k, generated in memory ----
-function toneWav() {
-  const rate = 44100, secs = 2, n = rate * secs;
+// ms: another length. silent: the same file without the tone.
+function toneWav(ms, silent) {
+  const rate = 44100, n = Math.round((rate * (ms || 2000)) / 1000);
   const data = Buffer.alloc(n * 2);
-  for (let i = 0; i < n; i++) {
+  for (let i = 0; i < n && !silent; i++) {
     data.writeInt16LE(Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 0.5 * 32767), i * 2);
   }
   const h = Buffer.alloc(44);
@@ -47,7 +48,7 @@ function serveFixtures() {
   const wav = toneWav();
   // Second origin (different port = different origin) serving the tone WITHOUT CORS headers:
   // an "ad CDN" whose media the extension can never hook in-page (cross-origin-no-cors).
-  const adServer = http.createServer((req, res) => {
+  const adServer = http.createServer(async (req, res) => {
     // The ad origin doubles as a genuinely cross-origin host for the iframe fixture: same
     // process boundary a real embedded player sits behind.
     const p = req.url.split("?")[0];
@@ -58,8 +59,15 @@ function serveFixtures() {
         return res.end(fs.readFileSync(file));
       }
     }
-    res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": wav.length });
-    res.end(wav);
+    // /cors-tone.wav: the tone with a CORS header, for an element that asks with crossorigin.
+    // ?ms: answered that late. ?len: a tone of that many ms in place of the 2 s.
+    const cors = p === "/cors-tone.wav" ? { "Access-Control-Allow-Origin": "*" } : {};
+    const query = new URL(req.url, "http://127.0.0.1").searchParams;
+    const late = +query.get("ms") || 0;
+    if (late) await sleep(late);
+    const body = +query.get("len") ? toneWav(+query.get("len"), false) : wav;
+    res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": body.length, ...cors });
+    res.end(body);
   });
   const adReady = new Promise((r) => adServer.listen(0, "127.0.0.1", () => r(adServer.address().port)));
   // Per-path request counter: lets a scenario assert how many times the redirect-safety probe
@@ -67,7 +75,7 @@ function serveFixtures() {
   // bytes=0-0 is the redirect probe's signature; media elements request open-ended ranges, so
   // counting only this keeps a looping <video> re-fetch from being charged to the extension.
   const counts = {};
-  const lateSeen = new Set(); // addresses /late.wav has answered slowly once
+  const lateSeen = new Set(); // addresses /late.wav and /clip.wav have answered slowly once
   let openGate = null;        // answers the /hold.js?ms=gate request that waits, if one does
   const server = http.createServer(async (req, res) => {
     const p = req.url.split("?")[0];
@@ -183,6 +191,22 @@ function serveFixtures() {
       }
       res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": wav.length, "Cache-Control": "no-store" });
       return res.end(wav);
+    }
+    // A clip of ?len ms, silent unless ?sound=1, whose body comes late: the first request for an
+    // address gets its headers at once and its bytes after ?ms, so a clip told to play stays
+    // without metadata that long. The redirect check and every later request are answered at
+    // once. The headers go out first because the check shares the cache entry of the element's
+    // own request and would wait for those headers.
+    if (p === "/clip.wav") {
+      const q = new URL(req.url, "http://127.0.0.1").searchParams;
+      const clip = toneWav(+q.get("len") || 46, q.get("sound") !== "1");
+      res.writeHead(200, { "Content-Type": "audio/wav", "Content-Length": clip.length, "Cache-Control": "no-store" });
+      if (req.headers.range !== "bytes=0-0" && !lateSeen.has(req.url)) {
+        lateSeen.add(req.url);
+        res.flushHeaders();
+        await sleep(+q.get("ms") || 0);
+      }
+      return res.end(clip);
     }
     // The tone as a same-origin file that is never stored, so every redirect check for it reaches
     // this server and is counted (the check fetches with cache "force-cache").
@@ -438,16 +462,17 @@ const captureSpyOff = (sw) => sw.evaluate(() => {
 });
 const captureCalls = (sw) => sw.evaluate(() => (globalThis.__capSpy ? globalThis.__capSpy.calls : 0));
 // A capture that is live by the worker's own records. The harness has no capture grant, so the
-// engine's update ack for the tab is stubbed (as in s44, s65 and s66), and the stop commands the
-// engine gets for it are counted. recordCapture records the capture with a level.
+// engine's update ack for the tab is stubbed (as in s44, s65 and s66), and the updates it
+// acknowledges and the stop commands the engine gets for the tab are counted, and kept in order
+// with their time and level (ev). recordCapture records the capture with a level.
 const stubCapture = (sw, tabId) => sw.evaluate(async (t) => {
   await ensureOffscreen();
   if (globalThis.__stubCap) chrome.runtime.sendMessage = globalThis.__stubCap.origSend;
-  const st = globalThis.__stubCap = { origSend: chrome.runtime.sendMessage.bind(chrome.runtime), stops: 0 };
+  const st = globalThis.__stubCap = { origSend: chrome.runtime.sendMessage.bind(chrome.runtime), stops: 0, updates: 0, ev: [] };
   chrome.runtime.sendMessage = (m, ...rest) => {
     if (m && m.target === "offscreen" && m.tabId === t) {
-      if (m.cmd === "update") return Promise.resolve({ ok: true });
-      if (m.cmd === "stop") st.stops++;
+      if (m.cmd === "update") { st.updates++; st.ev.push({ t: Date.now(), cmd: "update", gain: m.gain }); return Promise.resolve({ ok: true }); }
+      if (m.cmd === "stop") { st.stops++; st.ev.push({ t: Date.now(), cmd: "stop" }); }
     }
     return st.origSend(m, ...rest);
   };
@@ -1022,6 +1047,280 @@ async function heldClip(sw, page, tabId, ids) {
   let best = null;
   ids.forEach((id, k) => { if (ys[k] != null && (best == null || Math.abs(ys[k] - held.rect.y) < Math.abs(ys[best] - held.rect.y))) best = k; });
   return best == null ? null : ids[best];
+}
+
+// ---- unlock-player.html: a player that plays a short clip before its media ----
+// Opens unlock-player.html with this query and resolves with its page once the player is built
+// (a Media Source player records its media first). The query also tells pages apart for
+// tabIdByUrl.
+async function newUnlockPage(browser, port, query) {
+  const page = await browser.newPage();
+  try {
+    await page.goto(`http://127.0.0.1:${port}/unlock-player.html?${query}`, { waitUntil: "load" });
+    await page.waitForFunction(() => window.playerReady === true, { timeout: 15000 });
+    return page;
+  } catch (e) {
+    await page.close().catch(() => {});
+    throw e;
+  }
+}
+// When the recorder (tapInstall) saw the source node of the element with this id being made, on
+// the clock the page's event time stamps use, or null when the element never got one.
+const tapAt = (sw, tabId, id) => asContentScript(sw, tabId, (id) => {
+  const tap = window.__tap;
+  return tap && tap.at.has(id) ? tap.at.get(id) : null;
+}, [id]);
+// The same for one sub-frame: when each element's source node was made there (by element id, on
+// the clock of that frame's event time stamps) and what the element showed then.
+const tapFrameInstall = (sw, tabId, frameId) => asContentScript(sw, tabId, () => {
+  if (window.__tapFrame) return true;
+  const at = window.__tapFrame = new Map();
+  const make = AudioContext.prototype.createMediaElementSource;
+  AudioContext.prototype.createMediaElementSource = function (el) {
+    const n = make.call(this, el);
+    at.set(el.id, { at: performance.now(), rs: el.readyState, paused: el.paused });
+    return n;
+  };
+  return true;
+}, [], [frameId]);
+const tapFrameAt = (sw, tabId, frameId, id) => asContentScript(sw, tabId, (id) => (window.__tapFrame && window.__tapFrame.get(id)) || null, [id], [frameId]);
+// Adds an iframe with unlock-player.html and this query to the page and resolves with its frame
+// once the player in it is built. The address carries inframe=1 for frameIdOf.
+async function addPlayerFrame(page, query) {
+  await page.evaluate((src) => {
+    const f = document.createElement("iframe");
+    f.id = "inner";
+    f.allow = "autoplay";
+    f.style.cssText = "width:620px;height:420px;border:0;display:block";
+    f.src = src;
+    document.body.appendChild(f);
+  }, `/unlock-player.html?${query}&inframe=1`);
+  let inner = null;
+  for (let i = 0; i < 80 && !inner; i++) {
+    inner = page.frames().find((f) => f !== page.mainFrame() && f.url().includes("inframe=1")) || null;
+    if (!inner) await sleep(100);
+  }
+  if (!inner) throw new Error("the frame with the player never appeared");
+  await inner.waitForFunction(() => window.playerReady === true, { timeout: 20000 });
+  return inner;
+}
+// How the worker's engages for the tab were answered, in order, as short words.
+const engageAnswers = async (sw, tabId) => (await swSpyLog(sw)).filter((e) => e.cmd === "engage" && e.tabId === tabId)
+  .map((e) => (e.res ? (e.res.ok ? (e.res.waits ? "waits" : "ok") : e.res.reason) : "none"));
+// What the player showed when its source node was made: the last event the fixture logged before
+// that moment, as text.
+function shownAtHook(log, at) {
+  const last = log.filter((e) => e.t <= at).pop();
+  return last ? `${Math.round(at - last.t)} ms after its ${last.ev} event (source ${last.src}, readyState ${last.rs}, duration ${last.dur})` : "before any event";
+}
+const playerState = (page) => page.evaluate(() => window.player.state());
+const playerLog = (page) => page.evaluate(() => window.player.log());
+// Until the player's element plays the source of this kind with data, or the time is up.
+const playerPlays = (page, src, timeoutMs) => page.waitForFunction((src) => {
+  const s = window.player.state();
+  return s.src === src && !s.paused && s.rs >= 2;
+}, { timeout: timeoutMs || 5000 }, src).then(() => true, () => false);
+// The content script in the tab's top frame, the worker's passes held back, and the frame armed
+// at `gain` by the worker's own command, with the level stored for the tab so the frame's report
+// of a hook is taken. Only the frame's own paths act from here on. before: runs once the script
+// is in and before the arm, for a recorder that has to be there when the frame makes its
+// AudioContext. Resolves with the arm's answer and the function that lets passes through again.
+async function armAlone(ctx, tabId, gain, before) {
+  await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+  const restore = await dropPasses(ctx.sw, tabId);
+  if (before) await before();
+  await ctx.sw.evaluate((t, g) => sset(TABGAIN(t), g), tabId, gain);
+  const armed = await ctx.sw.evaluate((t, g) => chrome.tabs.sendMessage(t, { cmd: "arm", gain: g, useLimiter: true }, { frameId: 0 }).catch(() => null), tabId, gain);
+  return { armed, restore };
+}
+// A recorder of samples in a frame's isolated world, installed before the frame makes its
+// AudioContext: every context loads a worklet module at its birth. From the moment a source node
+// is made for an element, one worklet node reads what that node gives out (pre) and one what the
+// graph sends to the output (post), frame by frame on the audio thread. hookRecRead gives for
+// each hook: when it was made (the clock of event time stamps), the element's readyState then,
+// the first samples of the first sound the source gave out, and the level of the 150 ms from
+// that first sound on, before and after the gain.
+const hookRecInstall = (sw, tabId) => asContentScript(sw, tabId, () => {
+  if (window.__hookRec) { window.__hookRec.hooks.length = 0; return true; }
+  const rec = window.__hookRec = { hooks: [], errors: [] };
+  const code = `registerProcessor("hookrec", class extends AudioWorkletProcessor {
+    constructor() {
+      super();
+      this.first = false; this.sum = 0; this.n = 0; this.head = [];
+      this.span = Math.round(sampleRate * 0.15);
+      this.port.onmessage = () => this.port.postMessage({ rms: this.n ? Math.sqrt(this.sum / this.n) : null, n: this.n, head: this.head, rate: sampleRate });
+    }
+    process(inputs) {
+      const ch = inputs[0] && inputs[0][0];
+      if (ch) for (let i = 0; i < ch.length; i++) {
+        const x = ch[i];
+        if (!this.first && Math.abs(x) > 0.002) this.first = true;
+        if (this.first && this.n < this.span) { this.sum += x * x; this.n++; if (this.head.length < 8) this.head.push(x); }
+      }
+      return true;
+    }
+  });`;
+  const url = URL.createObjectURL(new Blob([code], { type: "text/javascript" }));
+  const Orig = window.AudioContext;
+  window.AudioContext = class extends Orig {
+    constructor(...a) {
+      super(...a);
+      this.audioWorklet.addModule(url).catch((e) => rec.errors.push(String(e)));
+      // for a scenario that acts at the moment the frame makes a context
+      document.dispatchEvent(new Event("hookrec-context"));
+    }
+  };
+  const make = Orig.prototype.createMediaElementSource;
+  const connect = AudioNode.prototype.connect;
+  const watch = (ctx, node) => {
+    try {
+      const w = new AudioWorkletNode(ctx, "hookrec", { numberOfInputs: 1, numberOfOutputs: 1, channelCount: 1, channelCountMode: "explicit" });
+      connect.call(node, w);
+      connect.call(w, ctx.destination);
+      return w;
+    } catch (e) { rec.errors.push(String(e)); return null; }
+  };
+  Orig.prototype.createMediaElementSource = function (el) {
+    const n = make.call(this, el);
+    rec.hooks.push({ id: el.id, at: performance.now(), rs: el.readyState, ctx: this, pre: watch(this, n), post: null });
+    return n;
+  };
+  AudioNode.prototype.connect = function (dst, ...rest) {
+    const r = connect.call(this, dst, ...rest);
+    if (dst === this.context.destination && this instanceof AnalyserNode) {
+      const h = rec.hooks.filter((x) => x.ctx === this.context && !x.post).pop();
+      if (h) h.post = watch(this.context, this);
+    }
+    return r;
+  };
+  return true;
+});
+const hookRecRead = (sw, tabId) => asContentScript(sw, tabId, async () => {
+  const rec = window.__hookRec;
+  if (!rec) return null;
+  const ask = (w) => (w ? new Promise((res) => { w.port.onmessage = (e) => res(e.data); w.port.postMessage(0); setTimeout(() => res(null), 500); }) : null);
+  const out = [];
+  for (const h of rec.hooks) {
+    const pre = await ask(h.pre), post = await ask(h.post);
+    out.push({
+      id: h.id, at: h.at, rs: h.rs,
+      head: pre ? pre.head.map((x) => +x.toFixed(4)) : null,
+      pre: pre && pre.rms != null ? +pre.rms.toFixed(4) : null, post: post && post.rms != null ? +post.rms.toFixed(4) : null,
+      ms: pre ? Math.round((pre.n * 1000) / pre.rate) : 0,
+    });
+  }
+  return { hooks: out, errors: rec.errors.slice() };
+});
+// Whether the first sound a source node gave out is the start of the harness's tone: it rises
+// from zero by about 0.029 a frame at 48 kHz. A hook that lands after the element has sounded
+// gives the tone from its middle, which looks like that only at a rising zero crossing (one
+// frame in 109). The recorder starts at the first sample above 0.002 either way, so the rise can
+// come with one frame near zero in front of it (seen with five Chromes side by side: -0.0027,
+// then 0.0078, 0.0398, 0.0678). Such a frame is skipped.
+function startsTone(head) {
+  const rises = (h) => !!h && h.length >= 3 && h[0] > 0 && h[0] < 0.035 && [h[1] - h[0], h[2] - h[1]].every((d) => d > 0.02 && d < 0.035);
+  return rises(head) || (!!head && Math.abs(head[0]) < 0.005 && rises(head.slice(1)));
+}
+// One start on an armed frame whose passes are held back, read by the recorder: the one hook the
+// frame took on the player's element, where the fixture's log puts it, and the levels. Resolves
+// with a setup failure as text, or with { h, log, where, ratio, state }.
+async function recordedStart(ctx, page, tabId, startIt) {
+  const { armed, restore } = await armAlone(ctx, tabId, 0.05, () => hookRecInstall(ctx.sw, tabId));
+  try {
+    if (!armed || !armed.running) return `setup failed: the frame is not armed with a running context (${JSON.stringify(armed)})`;
+    await sleep(400); // the context has its recorder module
+    await swClearSpy(ctx.sw);
+    await startIt();
+    await sleep(1500);
+    const read = await hookRecRead(ctx.sw, tabId);
+    if (!read || read.errors.length) return `setup failed: the recorder did not work (${read ? read.errors.join(" | ") : "not installed"})`;
+    const log = await playerLog(page);
+    const h = read.hooks.filter((x) => x.id === "player").pop() || null;
+    return {
+      h, log, hooks: read.hooks.length, state: await playerState(page),
+      where: h ? shownAtHook(log, h.at) : "none",
+      ratio: h && h.pre && h.post != null ? +(h.post / h.pre).toFixed(3) : null,
+      playingAt: (log.find((e) => e.ev === "playing") || {}).t,
+    };
+  } finally { await restore(); }
+}
+// The level check of such a start: one hook on the player, made before the element's playing
+// event, and the first 150 ms after the gain at 0.05 times what the source gives out.
+function atLevelFromTheStart(r, label) {
+  if (r.playingAt == null) return `setup failed: ${label} did not play`;
+  if (!r.h) return `BUG: ${label} was never hooked in the page`;
+  if (r.hooks !== 1) return `BUG: ${label} got ${r.hooks} source nodes`;
+  if (!(r.h.at < r.playingAt)) return `BUG: ${label} was hooked ${Math.round(r.h.at - r.playingAt)} ms after it started to play (${r.where}), so its start played at the site's own level`;
+  if (r.ratio == null || r.ratio < 0.03 || r.ratio > 0.07) return `BUG: the first 150 ms of ${label} play at ${r.ratio} times the source level, not at 0.05`;
+  return true;
+}
+const playerClick = async (page) => {
+  const pos = await page.evaluate(() => window.player.point());
+  await page.mouse.click(pos.x, pos.y);
+};
+// The measured sequence on a site with a saved level (0.05x). The arrival seeds the tab and the
+// pass arms the top frame. Then a trusted click starts the player: a silent clip of 46 ms as a
+// blob, and once that plays, the tone from the second origin (no CORS) in the same element.
+// Twice: the click comes while the pass still looks for a player, and after the pass is over
+// (the top frame stays armed). No source node is made for the element, it plays on, and the tab
+// ends in capture mode or with the note that capture waits for the popup, never in element mode.
+// idle: the query part for the source the element carries before the click.
+// A player that ends paused with no source node on it is a failed setup, not a fault of the
+// extension, which calls no pause(): the note then holds the fixture's log and the element's
+// error and network state.
+async function unlockWithSavedLevel(ctx, idle, tag) {
+  const host = "127.0.0.1";
+  const kinds = ["while the pass looks for a player", "after the pass gave up"];
+  const one = async (kind) => {
+    const mark = `${tag}${kinds.indexOf(kind) + 1}`;
+    let page = null, tabId = null;
+    try {
+      await swClearSpy(ctx.sw);
+      page = await newUnlockPage(ctx.browser, ctx.port, `${idle}clip=46&then=xo&swap=playing&${mark}`);
+      tabId = await tabIdByUrl(ctx.sw, mark);
+      if (!(await waitProbe(ctx.sw, 8000))) return `setup failed (${kind}): no pass looked at the page`;
+      if (kind === kinds[1]) await waitIdle(ctx.sw, tabId, 15000, 1000);
+      else await sleep(300);
+      const gain = await swGetGain(ctx.sw, tabId);
+      await tapInstall(ctx.sw, tabId);
+      await playerClick(page);
+      await page.waitForFunction(() => { const s = window.player.state(); return s.src === "xo" && !s.paused && s.rs >= 2; }, { timeout: 8000 }).catch(() => {});
+      await waitIdle(ctx.sw, tabId, 20000, 1500);
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = await page.evaluate(() => window.player.log());
+      const s1 = await playerState(page);
+      await sleep(500);
+      const s2 = await playerState(page);
+      const mode = await swGetMode(ctx.sw, tabId);
+      const noGrant = await ctx.sw.evaluate((t) => sget(TABNOGRANT(t)), tabId);
+      const lvl = at == null ? null : await tapLevels(ctx.sw, tabId, "player", 400);
+      const clip = log.find((e) => e.ev === "loadedmetadata" && e.src === "blob");
+      ctx.note(`${kind}: unlock clip of ${clip ? clip.dur.toFixed(3) : "?"} s, source node ${at == null ? "none" : shownAtHook(log, at)}${lvl ? `, reading ${lvl.pre} there` : ""}, player ${JSON.stringify({ src: s2.src, paused: s2.paused, bytes: s2.bytes })}, mode ${JSON.stringify(mode)}, note that capture waits ${JSON.stringify(noGrant)}`);
+      if (gain !== 0.05) return `setup failed (${kind}): the tab holds ${gain}, not the saved 0.05`;
+      if (s2.src !== "xo") return `setup failed (${kind}): the player did not get to its media (${JSON.stringify(s2)})`;
+      if (at != null) return `BUG (${kind}): the frame put a source node on the player's element ${shownAtHook(log, at)}, and the media from the other origin reads ${lvl ? lvl.pre : "nothing"} at that node, so it plays without sound${s2.paused || s2.ct === s1.ct ? ", and the player does not play on" : ""}`;
+      if (s2.paused || s2.ct === s1.ct) {
+        const el = await page.evaluate(() => { const v = document.getElementById("player"); return v ? { error: v.error ? `${v.error.code} ${v.error.message}` : null, networkState: v.networkState } : null; });
+        ctx.note(`${kind}: the player sits at ${JSON.stringify(s2)} with ${JSON.stringify(el)}, fixture log ${JSON.stringify(log)}`);
+        return `setup failed (${kind}): the player does not play on and has no source node (${JSON.stringify(s2)})`;
+      }
+      if (mode && mode.mode === "element") return `BUG (${kind}): the tab ends in element mode with media no hook can take (${JSON.stringify(mode)})`;
+      if (!(mode && mode.mode === "capture") && noGrant !== true) return `BUG (${kind}): the tab ends without a capture and without the note that capture waits for the popup (mode ${JSON.stringify(mode)}, note ${JSON.stringify(noGrant)})`;
+      return true;
+    } finally {
+      if (tabId != null) await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      if (page) await page.close().catch(() => {});
+    }
+  };
+  await swSaveSite(ctx.sw, host, 0.05);
+  try {
+    const failed = [];
+    for (const kind of kinds) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  } finally { await swForgetSite(ctx.sw, host); }
 }
 
 // ---- scenarios ----------------------------------------------------------
@@ -2856,21 +3155,22 @@ const scenarios = {
   },
 
   // A level the page knows BEFORE its player starts. The worker pre-arms the top frame while its
-  // restore is still waiting for a player, so the frame takes the player in the 'play' event
-  // itself, not a probe cadence later: on a tab turned down, the difference between a silent
+  // restore is still waiting for a player, so the frame takes the player before it sounds (in
+  // its 'play' event, or at its loadedmetadata where it starts without metadata, as this one
+  // does), not a probe cadence later: on a tab turned down, the difference between a silent
   // start and a moment of full volume. Two players: one that starts within the restore's
   // patience, one well after it (the frame stays armed past the give-up exit, and reports its
   // hook so the worker tracks the frame without a probe). The tell: the worker's first engage on
   // such a player finds it already hooked (the update path answers without `signal`), and the
-  // very first measure already sees the ducked level.
-  async s54_armed_frame_takes_player_at_play(ctx) {
+  // first measure once the player has its metadata already sees the ducked level.
+  async s54_armed_frame_takes_player_before_it_sounds(ctx) {
     const host = "127.0.0.1";
     const check = async (after, label) => {
       const page = await ctx.browser.newPage();
       try {
         await swClearLog(ctx.sw);
         await page.goto(`http://127.0.0.1:${ctx.port}/?auto=late&after=${after}`, { waitUntil: "load" });
-        await page.waitForFunction(() => { const v = document.querySelector("video"); return !!v && !v.paused; }, { timeout: after + 5000 });
+        await page.waitForFunction(() => { const v = document.querySelector("video"); return !!v && !v.paused && v.readyState >= 1; }, { timeout: after + 5000 });
         const id = await page.evaluate(() => document.querySelector("video").id);
         const playedAt = await page.evaluate((i) => window.feed.playedAt(i), id);
         const tabId = await tabIdOf(ctx.sw, ctx.port);
@@ -2988,7 +3288,8 @@ const scenarios = {
       });
       await swClearLog(ctx.sw);
       await page.reload({ waitUntil: "load" });
-      await page.waitForFunction(() => { const v = document.querySelector("video"); return !!v && !v.paused; }, { timeout: 8000 });
+      // with metadata: the player starts without it, and the frame takes it at its loadedmetadata
+      await page.waitForFunction(() => { const v = document.querySelector("video"); return !!v && !v.paused && v.readyState >= 1; }, { timeout: 8000 });
       const playedAt = await page.evaluate(() => window.feed.playedAt(document.querySelector("video").id));
       const m = await measureTop(ctx.sw, tabId);
       await sleep(1500);
@@ -4886,8 +5187,9 @@ const scenarios = {
     } finally { await page.close(); }
   },
 
-  // A saved level on arrival: the armed top frame has to take a shadow player at its first
-  // 'play', before any probe could.
+  // A saved level on arrival: the armed top frame has to take a shadow player before it sounds
+  // (at its loadedmetadata, since it starts without metadata), before any probe could. The first
+  // measure comes once the player has its metadata.
   async s83_shadow_saved_level_at_play(ctx) {
     const host = "127.0.0.1";
     const page = await ctx.browser.newPage();
@@ -4895,7 +5197,7 @@ const scenarios = {
       await swSaveSite(ctx.sw, host, 0.05);
       await swClearLog(ctx.sw);
       await page.goto(`http://127.0.0.1:${ctx.port}/shadow-feed.html?auto=late&after=1500`, { waitUntil: "load" });
-      await page.waitForFunction(() => !!window.autoId && !!window.feed.playedAt(window.autoId), { timeout: 8000 });
+      await page.waitForFunction(() => !!window.autoId && !!window.feed.playedAt(window.autoId) && window.feed.state(window.autoId).ready >= 1, { timeout: 8000 });
       const playedAt = await page.evaluate(() => window.feed.playedAt(window.autoId));
       const tabId = await tabIdByUrl(ctx.sw, "shadow-feed.html");
       const m = await measureTop(ctx.sw, tabId);
@@ -8389,6 +8691,1846 @@ const scenarios = {
       if (!mode || mode.mode !== "element" || mode.frameId !== inner.frameId || !levelIn(m)) return `BUG: the tab did not end in element mode on the player's frame ${inner.frameId} (mode ${JSON.stringify(mode)}, measure ${fmtMeasure(m)})`;
       return true;
     } finally { await closeLatePage(ctx.sw, page, tabId); }
+  },
+
+  // ---- silent start ----
+  // A player that plays a short clip in its element to unlock sound, and then loads its media
+  // into the same element (unlock-player.html). The one-shot hook goes to media that has shown
+  // itself: an element without metadata gets no hook until its metadata is there, and a clip
+  // shorter than 1.5 s that does not loop is left alone.
+
+  // The measured sequence with a saved level: the element carries a source from the second
+  // origin before the click, plays a silent clip of 46 ms, and gets the tone from the second
+  // origin once that clip plays (see unlockWithSavedLevel).
+  async s106_unlock_clip_then_foreign_media_gets_no_hook(ctx) {
+    return unlockWithSavedLevel(ctx, "idle=xo&", "s106=a");
+  },
+
+  // The same with an element that carries no source before the click.
+  async s106b_unlock_clip_in_a_fresh_element_gets_no_hook(ctx) {
+    return unlockWithSavedLevel(ctx, "", "s106=b");
+  },
+
+  // The arm lands while an unlock clip sounds: a clip of 1.4 s with a tone that the page started
+  // before the frame was armed, with the tone from the second origin to follow when it has ended.
+  // The arm takes media that sounds (takeSounding), and leaves this clip alone. The worker's
+  // passes are held back, so only the arm acts.
+  async s106c_arm_leaves_a_sounding_unlock_clip(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "clip=1400&sound=1&swap=ended&then=xo&s106=c");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=c");
+    let restore = null;
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      restore = await dropPasses(ctx.sw, tabId);
+      await tapInstall(ctx.sw, tabId);
+      await page.evaluate(() => { window.player.start(); });
+      const plays = await playerPlays(page, "blob", 3000);
+      await ctx.sw.evaluate((t) => sset(TABGAIN(t), 0.05), tabId);
+      const armed = await ctx.sw.evaluate((t) => chrome.tabs.sendMessage(t, { cmd: "arm", gain: 0.05, useLimiter: true }, { frameId: 0 }).catch(() => null), tabId);
+      await sleep(250);
+      const during = await playerState(page);
+      const atClip = await tapAt(ctx.sw, tabId, "player");
+      const follows = await playerPlays(page, "xo", 5000);
+      await sleep(500);
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = await playerLog(page);
+      ctx.note(`arm ${JSON.stringify(armed)} while the clip played (${JSON.stringify({ src: during.src, ended: during.ended, ct: during.ct })}), source node ${at == null ? "none" : shownAtHook(log, at)}`);
+      if (!plays || !armed || !armed.running) return `setup failed: clip plays ${plays}, arm ${JSON.stringify(armed)}`;
+      if (during.src !== "blob" || during.ended) return `setup failed: the clip was over when the arm had landed (${JSON.stringify(during)})`;
+      if (atClip != null) return `BUG: the arm took the unlock clip while it sounded (source node ${shownAtHook(log, atClip)}), and the media that follows from the other origin plays without sound`;
+      if (!follows) return "setup failed: the player did not get to its media";
+      if (at != null) return `BUG: the frame put a source node on the player's element ${shownAtHook(log, at)}`;
+      return true;
+    } finally {
+      if (restore) await restore();
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // An engage sent while the unlock clip is current. Three times, each with the worker's passes
+  // held back and the engage sent the way the worker sends it.
+  // A clip of 1.4 s that plays: the engage answers with the refusal "unshown" and nothing is
+  // hooked. The same clip from a server that answers after 2.5 s, so the element has started and
+  // has no metadata: the engage answers at once, ok and without a hook (waits), and nothing is
+  // hooked then or once the clip has shown its length. The tone as a file from the second origin
+  // with CORS, answered after 700 ms: the engage answers the same way at once, the frame it has
+  // armed hooks the file at its loadedmetadata, before it plays, and the level is on it. The
+  // frame has made its AudioContext before the metadata, so the hook follows the metadata with
+  // nothing awaited in between.
+  async s106d_engage_takes_no_hook_before_metadata_and_refuses_a_short_clip(ctx) {
+    const kinds = { "short clip": "clip=1400&sound=1&then=none", "clip held without metadata": "clip=1400&sound=1&kind=file&hold=2500&then=none", "file answered after 700 ms": "then=cors&hold=700" };
+    const one = async (kind) => {
+      const mark = `s106=d${Object.keys(kinds).indexOf(kind) + 1}`;
+      const page = await newUnlockPage(ctx.browser, ctx.port, `${kinds[kind]}&${mark}`);
+      const tabId = await tabIdByUrl(ctx.sw, mark);
+      let restore = null;
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        restore = await dropPasses(ctx.sw, tabId);
+        await tapInstall(ctx.sw, tabId);
+        // when the frame makes its AudioContext (the recorder announces each one)
+        await hookRecInstall(ctx.sw, tabId);
+        await page.evaluate(() => {
+          window.ctxAt = null;
+          document.addEventListener("hookrec-context", () => { if (window.ctxAt == null) window.ctxAt = performance.now(); });
+          window.player.start();
+        });
+        if (kind === "short clip") await playerPlays(page, "blob", 3000);
+        else await sleep(150);
+        const before = await playerState(page);
+        const t0 = Date.now();
+        const res = await raced(ctx.sw.evaluate((t) => engageFrame(t, 0, { cmd: "engage", gain: 0.05, useLimiter: true }), tabId), 8000);
+        const ms = Date.now() - t0;
+        const after = await playerState(page);
+        const atAnswer = await tapAt(ctx.sw, tabId, "player");
+        // what the frame does once the media has shown itself
+        if (kind !== "short clip") {
+          await page.waitForFunction(() => window.player.state().rs >= 1, { timeout: 6000 }).catch(() => {});
+          await sleep(700);
+        }
+        const at = await tapAt(ctx.sw, tabId, "player");
+        const log = await playerLog(page);
+        const ctxAt = await page.evaluate(() => window.ctxAt);
+        const lm = log.find((e) => e.ev === "loadedmetadata");
+        const m = kind === "file answered after 700 ms" ? await measureTop(ctx.sw, tabId) : null;
+        ctx.note(`${kind}: engage sent at readyState ${before.rs}, answer ${res === HUNG ? "none" : JSON.stringify(res)} after ${ms} ms at readyState ${after.rs}, source node ${at == null ? "none" : shownAtHook(log, at)}${ctxAt != null && lm ? `, context made ${Math.round(lm.t - ctxAt)} ms before the metadata` : ""}${m ? `, measure ${fmtMeasure(m)}` : ""}`);
+        if (before.paused || (kind === "short clip" ? before.rs < 1 : before.rs !== 0)) return `setup failed (${kind}): the clip was not in the state the engage is to meet (${JSON.stringify(before)})`;
+        if (res === HUNG) return `BUG (${kind}): the engage did not answer within 8 s`;
+        if (kind === "short clip") {
+          if (at != null || (res && res.ok)) return `BUG (${kind}): the engage hooked the clip (${at == null ? JSON.stringify(res) : shownAtHook(log, at)}), so media the page loads into the element later can lose its sound`;
+          if (!res || res.reason !== "unshown") return `BUG (${kind}): the engage answered ${JSON.stringify(res)}, not the refusal for media that has not shown itself`;
+          if (ms > 1000) return `BUG (${kind}): the refusal took ${ms} ms, a clip with metadata needs no wait`;
+          return true;
+        }
+        if (atAnswer != null) return `BUG (${kind}): the engage hooked the clip before it had metadata (${shownAtHook(log, atAnswer)}), so media the page loads into the element later can lose its sound`;
+        if (after.rs !== 0) return `setup failed (${kind}): the metadata came before the engage had answered (${JSON.stringify(after)})`;
+        if (!res || !res.ok || res.engaged !== false || !res.waits) return `BUG (${kind}): the engage answered ${JSON.stringify(res)}, not ok without a hook for a pick that has no metadata`;
+        if (ms > 1000) return `BUG (${kind}): the engage answered after ${ms} ms, it is not to wait for the metadata of its pick`;
+        if (!lm) return `setup failed (${kind}): the clip did not get its metadata`;
+        if (kind === "clip held without metadata") {
+          if (at != null) return `BUG (${kind}): the frame hooked the clip once it had shown its length (${shownAtHook(log, at)}), so media the page loads into the element later can lose its sound`;
+          return true;
+        }
+        if (at == null) return `BUG (${kind}): the frame the engage armed did not hook the file at its metadata`;
+        const shown = log.filter((e) => e.t <= at).pop();
+        if (!shown || shown.rs < 1) return `BUG (${kind}): the file was hooked before it had metadata (${shownAtHook(log, at)})`;
+        const playing = log.find((e) => e.ev === "playing");
+        if (playing && at > playing.t) return `BUG (${kind}): the file was hooked ${Math.round(at - playing.t)} ms after it started to play (${shownAtHook(log, at)}), so its start played at the site's own level`;
+        if (ctxAt == null || ctxAt > lm.t) return `BUG (${kind}): the frame made its AudioContext only once the file had its metadata (${ctxAt == null ? "never" : `${Math.round(ctxAt - lm.t)} ms after it`}), so the hook waited for the context while the file was starting (${shownAtHook(log, at)})`;
+        if (!levelIn(m)) return `BUG (${kind}): the level is not on the file (${fmtMeasure(m)})`;
+        return true;
+      } finally {
+        if (restore) await restore();
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const kind of Object.keys(kinds)) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // The check right before the hook. The player's element carries the tone as a file from the
+  // second origin with CORS, from a server that takes 700 ms for every answer, and has its
+  // metadata: it passes the engage's first look. At the moment the frame makes its AudioContext,
+  // which is after that look and before the hook, the page loads the element again and tells it
+  // to play. The element then shows the same address and has no metadata, and the engage refuses
+  // with "unshown" instead of hooking it.
+  async s106e_engage_checks_again_right_before_the_hook(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "idle=cors&hold=700&s106=e");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=e");
+    let restore = null;
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      restore = await dropPasses(ctx.sw, tabId);
+      await hookRecInstall(ctx.sw, tabId);
+      await page.waitForFunction(() => window.player.state().rs >= 1, { timeout: 5000 }).catch(() => {});
+      await page.evaluate(() => {
+        window.loadedAgainAt = null;
+        document.addEventListener("hookrec-context", () => {
+          const v = document.getElementById("player");
+          window.loadedAgainAt = performance.now();
+          v.load();
+          v.play().catch(() => {});
+        }, { once: true });
+      });
+      const before = await playerState(page);
+      const res = await raced(ctx.sw.evaluate((t) => engageFrame(t, 0, { cmd: "engage", gain: 0.05, useLimiter: true }), tabId), 8000);
+      const after = await playerState(page);
+      const read = await hookRecRead(ctx.sw, tabId);
+      const loadedAgainAt = await page.evaluate(() => window.loadedAgainAt);
+      const h = read && read.hooks.filter((x) => x.id === "player").pop();
+      ctx.note(`engage sent at ${JSON.stringify({ src: before.src, paused: before.paused, rs: before.rs })}, the page loaded the element again ${loadedAgainAt == null ? "never" : "when the frame made its context"}, answer ${res === HUNG ? "none" : JSON.stringify(res)} at ${JSON.stringify({ src: after.src, paused: after.paused, rs: after.rs })}, source node ${h ? `made at readyState ${h.rs}` : "none"}`);
+      if (before.rs < 1 || before.src !== "cors") return `setup failed: the element does not show its media before the engage (${JSON.stringify(before)})`;
+      if (res === HUNG) return "BUG: the engage did not answer within 8 s";
+      if (loadedAgainAt == null) return `setup failed: the frame made no context during the engage (${JSON.stringify(res)})`;
+      if (h && h.rs === 0) return `BUG: the engage hooked an element that the page loaded again during the engage and that has no metadata (source node made at readyState 0, answer ${JSON.stringify(res)})`;
+      if (h || (res && res.ok) || after.rs !== 0 || after.src !== "cors") return `setup failed: the element was not without metadata at the hook (${JSON.stringify(after)})`;
+      if (!res || res.reason !== "unshown") return `BUG: the engage answered ${JSON.stringify(res)}, not the refusal for media that has not shown itself`;
+      return true;
+    } finally {
+      if (restore) await restore();
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // A slider move while the unlock clip plays (1.4 s with a tone, the tone from the second origin
+  // follows when it has ended). The engage refuses the clip, and the user action goes to capture,
+  // which the harness stubs: the tab is in capture mode, nothing is hooked, and the player plays
+  // on with the media that follows, still in capture mode.
+  async s106f_slider_move_during_the_unlock_clip_goes_to_capture(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "clip=1400&sound=1&swap=ended&then=xo&s106=f");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=f");
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      await tapInstall(ctx.sw, tabId);
+      await stubCapture(ctx.sw, tabId);
+      await page.evaluate(() => { window.player.start(); });
+      const plays = await playerPlays(page, "blob", 3000);
+      const r = await raced(swSetGain(ctx.sw, tabId, 0.05), 8000);
+      const during = await playerState(page);
+      const follows = await playerPlays(page, "xo", 5000);
+      await waitIdle(ctx.sw, tabId, 12000, 1200);
+      const s1 = await playerState(page);
+      await sleep(400);
+      const s2 = await playerState(page);
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = await playerLog(page);
+      const mode = await swGetMode(ctx.sw, tabId);
+      ctx.note(`setGain during the clip ${r === HUNG ? "did not answer" : JSON.stringify(r)} (clip at ${JSON.stringify({ src: during.src, ended: during.ended, ct: during.ct })}), source node ${at == null ? "none" : shownAtHook(log, at)}, then player ${JSON.stringify({ src: s2.src, paused: s2.paused })}, mode ${JSON.stringify(mode)}`);
+      if (!plays) return "setup failed: the unlock clip did not play";
+      if (r === HUNG) return "BUG: the slider move did not answer within 8 s";
+      if (during.src !== "blob" || during.ended) return `setup failed: the clip was over when the slider move had answered (${JSON.stringify(during)})`;
+      if (r.mode === "element" || at != null) return `BUG: the slider move hooked the unlock clip (${JSON.stringify(r)}, source node ${at == null ? "none" : shownAtHook(log, at)}), and the media that follows from the other origin plays without sound`;
+      if (r.mode !== "capture") return `BUG: the slider move did not end in capture mode (${JSON.stringify(r)})`;
+      if (!follows || s2.paused || s2.ct === s1.ct) return `BUG: the player does not play on with its media (${JSON.stringify(s2)})`;
+      if (!mode || mode.mode !== "capture") return `BUG: the tab left capture mode once the media played (${JSON.stringify(mode)})`;
+      return true;
+    } finally {
+      await unstubCapture(ctx.sw);
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // Kept: a normal video with preload none, started by a trusted click on it, on a frame that is
+  // armed at 0.05x. The file comes from the second origin with CORS, so nothing of it is loaded
+  // before the click. The frame hooks the clip before it plays, and the first 150 ms that leave
+  // the graph are at 0.05 times what the clip gives out, read sample by sample on the audio
+  // thread. The worker's passes are held back, so no engage can have done it.
+  async s106g_preload_none_click_start_is_at_the_level(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "idle=cors&preload=none&s106=g");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=g");
+    try {
+      const before = await playerState(page);
+      const r = await recordedStart(ctx, page, tabId, () => playerClick(page));
+      if (typeof r === "string") return r;
+      ctx.note(`before the click readyState ${before.rs}, source node ${r.where}, first sound ${r.h ? JSON.stringify(r.h.head.slice(0, 4)) : "none"}, first 150 ms before the gain ${r.h && r.h.pre} and after it ${r.h && r.h.post}, ratio ${r.ratio}`);
+      if (before.rs !== 0 || !before.paused) return `setup failed: the clip had metadata before the click (${JSON.stringify(before)})`;
+      if (r.state.paused) return `setup failed: the click did not start the clip (${JSON.stringify(r.state)})`;
+      const ok = atLevelFromTheStart(r, "the clip started by a click");
+      if (ok !== true) return ok;
+      if (!startsTone(r.h.head)) return `BUG: the first sound through the hook is not the start of the clip (${JSON.stringify(r.h.head)}), so its start played at the site's own level`;
+      return true;
+    } finally {
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // Kept: the same file in a fresh element that the page starts by script on an armed frame: the
+  // element gets its source and is told to play in one go, so its play event comes without
+  // metadata. The frame hooks it before it plays, and the first 150 ms are at the level.
+  async s106h_script_start_on_an_armed_frame_is_at_the_level(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "then=cors&s106=h");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=h");
+    try {
+      const r = await recordedStart(ctx, page, tabId, () => page.evaluate(() => { window.player.start(); }));
+      if (typeof r === "string") return r;
+      const play = r.log.find((e) => e.ev === "play");
+      ctx.note(`play event at readyState ${play && play.rs}, source node ${r.where}, first sound ${r.h ? JSON.stringify(r.h.head.slice(0, 4)) : "none"}, first 150 ms before the gain ${r.h && r.h.pre} and after it ${r.h && r.h.post}, ratio ${r.ratio}`);
+      if (!play || play.rs !== 0) return `setup failed: the play event did not come without metadata (${JSON.stringify(play)})`;
+      const ok = atLevelFromTheStart(r, "the clip started by script");
+      if (ok !== true) return ok;
+      if (!startsTone(r.h.head)) return `BUG: the first sound through the hook is not the start of the clip (${JSON.stringify(r.h.head)}), so its start played at the site's own level`;
+      return true;
+    } finally {
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // Kept, five players started by script on an armed frame, each hooked in the page before it
+  // plays, with the level on it. A clip of 0.8 s that loops. An AUDIO element with a clip of 3 s.
+  // A Media Source player whose length reads 0 at loadedmetadata and becomes real when its media
+  // is appended 300 ms later. A player inside an open shadow root that gets its file and is told
+  // to play in one go, so it starts without metadata. And the Media Source player inside an open
+  // shadow root.
+  async s106i_looping_clip_audio_clip_and_late_length_are_hooked(ctx) {
+    const kinds = { "looping clip of 0.8 s": "clip=800&sound=1&loop=1&then=none", "audio clip of 3 s": "tag=audio&clip=3000&sound=1&then=none", "length 0 at loadedmetadata": "mse=zero", "player in a shadow root": "shadow=1&then=cors", "shadow root, length 0 at loadedmetadata": "shadow=1&mse=zero" };
+    const one = async (kind) => {
+      const mark = `s106=i${Object.keys(kinds).indexOf(kind) + 1}`;
+      const page = await newUnlockPage(ctx.browser, ctx.port, `${kinds[kind]}&${mark}`);
+      const tabId = await tabIdByUrl(ctx.sw, mark);
+      try {
+        const r = await recordedStart(ctx, page, tabId, () => page.evaluate(() => { window.player.start(); }));
+        if (typeof r === "string") return `${r} (${kind})`;
+        const lm = r.log.find((e) => e.ev === "loadedmetadata");
+        ctx.note(`${kind}: length ${lm ? lm.dur : "?"} at loadedmetadata and ${r.state.dur} later, source node ${r.where}, first 150 ms before the gain ${r.h && r.h.pre} and after it ${r.h && r.h.post}, ratio ${r.ratio}`);
+        if (kind.includes("length 0 at loadedmetadata") && !(lm && lm.dur === 0 && r.state.dur > 1.5)) return `setup failed (${kind}): the length reads ${lm && lm.dur} at loadedmetadata and ${r.state.dur} later`;
+        const ok = atLevelFromTheStart(r, `the ${kind}`);
+        return ok === true ? true : `${ok} (${kind})`;
+      } finally {
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const kind of Object.keys(kinds)) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // The price of the short rule, kept as a scenario so a change of it is a decision: an AUDIO
+  // element with a clip of 0.8 s that does not loop, started by script on an armed frame, plays
+  // to its end and gets no source node. It plays at the site's own level.
+  async s106j_short_audio_clip_is_not_hooked_in_the_page(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "tag=audio&clip=800&sound=1&then=none&s106=j");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=j");
+    let restore = null;
+    try {
+      const a = await armAlone(ctx, tabId, 0.05, () => tapInstall(ctx.sw, tabId));
+      restore = a.restore;
+      await page.evaluate(() => { window.player.start(); });
+      await page.waitForFunction(() => window.player.state().ended, { timeout: 5000 }).catch(() => {});
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = await playerLog(page);
+      const st = await playerState(page);
+      ctx.note(`arm ${JSON.stringify(a.armed)}, clip of ${st.dur} s ended ${st.ended}, source node ${at == null ? "none" : shownAtHook(log, at)}`);
+      if (!a.armed || !a.armed.running) return `setup failed: the frame is not armed (${JSON.stringify(a.armed)})`;
+      if (!st.ended) return `setup failed: the clip did not play to its end (${JSON.stringify(st)})`;
+      if (at != null) return `BUG: the frame hooked a clip of ${st.dur} s that does not loop (source node ${shownAtHook(log, at)})`;
+      return true;
+    } finally {
+      if (restore) await restore();
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // A user action while hookable media loads slowly. A normal clip (3 s, looping) from a server
+  // that answers after 3 s is started by script, and the slider moves 0.5 s later. The engage
+  // takes no hook on media without metadata and does not wait for it: the slider move answers
+  // element mode at once, and no capture is started in between (the harness stubs the capture
+  // and counts what reaches it). Once the metadata is there the frame hooks the clip before it
+  // plays, and the tab is in element mode with the level on the clip.
+  async s106k_slow_metadata_ends_in_element_mode(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "then=file&hold=3000&s106=k");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=k");
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      await tapInstall(ctx.sw, tabId);
+      await stubCapture(ctx.sw, tabId);
+      const t0 = Date.now();
+      await page.evaluate(() => { window.player.start(); });
+      await sleep(Math.max(0, 500 - (Date.now() - t0)));
+      const sentAt = Date.now() - t0;
+      const r = await raced(swSetGain(ctx.sw, tabId, 0.05), 9000);
+      const answeredAt = Date.now() - t0;
+      const atAnswer = await playerState(page);
+      await playerPlays(page, "file", 6000);
+      const w = await waitMeasure(ctx.sw, tabId, levelIn, 3000);
+      await waitIdle(ctx.sw, tabId, 8000, 1000);
+      const mode = await swGetMode(ctx.sw, tabId);
+      const log = await playerLog(page);
+      const play = log.find((e) => e.ev === "play"), lm = log.find((e) => e.ev === "loadedmetadata"), playing = log.find((e) => e.ev === "playing");
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const cap = await ctx.sw.evaluate(() => (globalThis.__stubCap ? { updates: globalThis.__stubCap.updates, stops: globalThis.__stubCap.stops } : null));
+      const st = await playerState(page);
+      ctx.note(`slider moved ${sentAt} ms after the start, setGain ${r === HUNG ? "did not answer" : JSON.stringify(r)} after ${answeredAt} ms (readyState ${atAnswer.rs}), metadata ${lm && play ? Math.round(lm.t - play.t) : "?"} ms after the play event, source node ${at == null ? "none" : `${shownAtHook(log, at)}${playing ? `, ${Math.round(playing.t - at)} ms before the playing event` : ""}`}, capture updates ${cap ? cap.updates : "?"}, mode ${JSON.stringify(mode)}, measure ${fmtMeasure(w.m || w.last)}`);
+      if (r === HUNG) return "BUG: the slider move did not answer within 9 s";
+      if (!lm || !play || !playing || lm.t - play.t < 2500 || st.paused) return `setup failed: the clip did not get its metadata about 3 s after its start and play (${JSON.stringify(st)})`;
+      if (atAnswer.rs !== 0) return `setup failed: the clip had its metadata when the slider move answered (${JSON.stringify(atAnswer)})`;
+      if (r.mode !== "element") return `BUG: the slider move answered ${JSON.stringify(r)} while the clip had no metadata, not element mode, so slow media sends the tab to capture`;
+      if (answeredAt - sentAt > 1500) return `BUG: the slider move answered after ${answeredAt - sentAt} ms, the engage is not to wait for the metadata of its pick`;
+      if (cap && cap.updates) return `BUG: a capture was applied ${cap.updates} time(s) although the media only loads slowly`;
+      if (at == null) return "BUG: the frame did not hook the clip once it had its metadata";
+      const shown = log.filter((e) => e.t <= at).pop();
+      if (!shown || shown.rs < 1) return `BUG: the clip was hooked before it had metadata (${shownAtHook(log, at)})`;
+      if (at > playing.t) return `BUG: the clip was hooked ${Math.round(at - playing.t)} ms after it started to play, so its start played at the site's own level`;
+      if (!mode || mode.mode !== "element") return `BUG: the tab ends in ${mode ? mode.mode : "no"} mode although the clip plays and can be adjusted in the page (${JSON.stringify(mode)})`;
+      if (!w.m) return `BUG: the level is not on the clip in element mode (${fmtMeasure(w.last)})`;
+      return true;
+    } finally {
+      await unstubCapture(ctx.sw);
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // A player whose length grows from zero: a Media Source player that sets its length to 0 and
+  // appends its media in pieces of 250 ms, one every 250 ms, so the length is under 1.5 s for the
+  // first second of playback. Started by script on an armed frame, it is hooked in the page
+  // within half a second of its playing event, and the level is on it. A clip that has played
+  // past the length it first reported is no fixed clip.
+  async s106l_growing_length_is_hooked_soon_after_it_plays(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "mse=live&step=250&s106=l");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=l");
+    let restore = null;
+    try {
+      const a = await armAlone(ctx, tabId, 0.05, () => tapInstall(ctx.sw, tabId));
+      restore = a.restore;
+      await page.evaluate(() => { window.player.start(); });
+      await playerPlays(page, "blob", 5000);
+      await sleep(1800);
+      const m = await measureTop(ctx.sw, tabId);
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = await playerLog(page);
+      const playing = log.find((e) => e.ev === "playing"), lm = log.find((e) => e.ev === "loadedmetadata");
+      const lengths = log.filter((e) => e.ev === "durationchange" && e.rs >= 1).map((e) => +e.dur.toFixed(2));
+      const late = at != null && playing ? Math.round(at - playing.t) : null;
+      ctx.note(`arm ${JSON.stringify(a.armed)}, length ${lm ? lm.dur : "?"} at loadedmetadata, then ${lengths.slice(0, 8).join(" ")}, source node ${at == null ? "none" : `${shownAtHook(log, at)}, ${late} ms after the playing event`}, measure ${fmtMeasure(m)}`);
+      if (!a.armed || !a.armed.running) return `setup failed: the frame is not armed (${JSON.stringify(a.armed)})`;
+      if (!playing || !lm || lm.dur !== 0 || lengths.filter((d) => d > 0 && d < 1.5).length < 3) return `setup failed: the player's length did not grow from zero in small steps (${lengths.join(" ")})`;
+      if (at == null) return "BUG: the player was never hooked in the page";
+      if (late > 500) return `BUG: the player played ${late} ms at the site's own level before the frame hooked it`;
+      if (!levelIn(m)) return `BUG: the level is not on the player (${fmtMeasure(m)})`;
+      return true;
+    } finally {
+      if (restore) await restore();
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // A restore pass that meets the unlock clip, with nothing held back. The page plays an unlock
+  // clip of 1.4 s with a tone and then hookable media in the same element, and the tab gets its
+  // level while the clip plays. The pass's engage is refused ("unshown"), which the worker takes
+  // as a reason to keep waiting: the top frame stays armed and the pass probes again. The media
+  // that follows gets the level, with the one source node made once that media had its metadata
+  // and before it plays, which only a frame that stayed armed can do, and the tab ends in element
+  // mode on the top frame.
+  async s106m_pass_keeps_waiting_through_the_unlock_clip(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "clip=1400&sound=1&swap=ended&then=ok&s106=m");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=m");
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      await tapInstall(ctx.sw, tabId);
+      await swClearSpy(ctx.sw);
+      await page.evaluate(() => { window.player.start(); });
+      const plays = await playerPlays(page, "blob", 3000);
+      await ctx.sw.evaluate(async (t) => { await sset(TABGAIN(t), 0.05); kickRestore(t, false); }, tabId);
+      const follows = await page.waitForFunction(() => { const st = window.player.state(); return st.dur === 2 && !st.paused && st.rs >= 2; }, { timeout: 8000 }).then(() => true, () => false);
+      const w = await waitMeasure(ctx.sw, tabId, levelIn, 8000);
+      const ended = await waitIdle(ctx.sw, tabId, 12000, 1000);
+      const engages = (await swSpyLog(ctx.sw)).filter((e) => e.cmd === "engage" && e.res);
+      const refusals = engages.filter((e) => e.res.reason === "unshown").length;
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = await playerLog(page);
+      const mode = await swGetMode(ctx.sw, tabId);
+      const shown = at == null ? null : log.filter((e) => e.t <= at).pop();
+      const follow = log.find((e) => e.ev === "playing" && e.dur === 2);
+      ctx.note(`${engages.length} engage(s) of the pass, ${refusals} refused as unshown, source node ${at == null ? "none" : `${shownAtHook(log, at)}${follow ? `, ${Math.round(follow.t - at)} ms before the playing event of the media after the clip` : ""}`}, measure ${fmtMeasure(w.m || w.last)}, pass ended ${ended}, mode ${JSON.stringify(mode)}`);
+      if (!plays || !follows) return `setup failed: the unlock clip plays ${plays}, the media after it ${follows}`;
+      if (shown && shown.dur !== 2) return `BUG: the unlock clip was hooked (source node ${shownAtHook(log, at)}), not the media that follows it`;
+      if (!refusals) return `setup failed: no engage of the pass met the unlock clip (${JSON.stringify(engages.map((e) => e.res))})`;
+      if (at == null || !w.m) return `BUG: the pass did not keep waiting after the refusal, the media after the clip has no hook at the level (measure ${fmtMeasure(w.last)}, mode ${JSON.stringify(mode)})`;
+      if (follow && at > follow.t) return `BUG: the media after the clip was hooked ${Math.round(at - follow.t)} ms after it started to play, the pass did not keep the frame armed`;
+      if (!ended) return "BUG: the pass did not end within 12 s";
+      if (!mode || mode.mode !== "element" || mode.frameId !== 0) return `BUG: the tab did not end in element mode on the top frame (${JSON.stringify(mode)})`;
+      return true;
+    } finally {
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // Kept: a press keeps its intent across the wait for metadata. Clip A plays at the level
+  // (0.05x) and keeps playing. A second player B with preload none sits below it, with a hookable
+  // source (the tone as a file from the second origin with CORS) and no metadata. A trusted click
+  // on B starts it. A play by script would not take the hook off a clip that sounds, a press
+  // does: B is hooked in the page before it plays, and it is the clip the frame holds, at the
+  // level.
+  async s106n_press_on_a_player_without_metadata_keeps_its_intent(ctx) {
+    const page = await newFeedPage(ctx.browser, ctx.port);
+    const tabId = await tabIdOf(ctx.sw, ctx.port);
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      await tapInstall(ctx.sw, tabId);
+      const a = await page.evaluate(() => window.feed.addAudible());
+      await sleep(300);
+      const r1 = await swSetGain(ctx.sw, tabId, 0.05);
+      if (r1.mode !== "element" || !r1.confirmed) return `setup failed: ${JSON.stringify(r1)}`;
+      await page.evaluate(async () => {
+        const v = document.createElement("video");
+        v.id = "late";
+        v.preload = "none";
+        v.loop = true;
+        v.style.cssText = "width:560px;height:315px;display:block;background:#000;margin:0 auto 24px";
+        v.crossOrigin = "anonymous";
+        v.src = (await (await fetch("/adsrc")).text()).trim().replace("ad-tone.wav", "cors-tone.wav");
+        v.addEventListener("click", () => { v.play().catch(() => {}); });
+        v.addEventListener("playing", (e) => { if (v.__playingAt == null) v.__playingAt = e.timeStamp; });
+        v.addEventListener("loadedmetadata", (e) => { v.__metaAt = e.timeStamp; });
+        document.getElementById("feed").appendChild(v);
+      });
+      await sleep(2600); // the insertion's churn drains
+      await waitIdle(ctx.sw, tabId, 10000, 1000);
+      const before = await page.evaluate(() => { const v = document.getElementById("late"); return { paused: v.paused, rs: v.readyState }; });
+      const pos = await page.evaluate(() => { const v = document.getElementById("late"); v.scrollIntoView({ block: "center" }); const r = v.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; });
+      await sleep(250);
+      await swClearSpy(ctx.sw);
+      await page.mouse.click(pos.x, pos.y);
+      await sleep(1200);
+      const at = await tapAt(ctx.sw, tabId, "late");
+      const b = await page.evaluate(() => { const v = document.getElementById("late"); return { paused: v.paused, playingAt: v.__playingAt, metaAt: v.__metaAt }; });
+      const aPlays = await page.evaluate((i) => window.feed.state(i), a);
+      const byWorker = (await swSpyLog(ctx.sw)).find((e) => e.cmd === "engage" && e.res && e.res.ok && "signal" in e.res);
+      await recordReports(ctx.sw, tabId);
+      const held = await heldClip(ctx.sw, page, tabId, [a, "late"]);
+      const m = await measureTop(ctx.sw, tabId);
+      ctx.note(`B before the click ${JSON.stringify(before)}, A still plays ${!aPlays.paused}, B's source node ${at == null ? "none" : `${Math.round(at - b.metaAt)} ms after its metadata and ${Math.round(b.playingAt - at)} ms before it played`}, held clip ${held === "late" ? "B" : held === a ? "A" : "none"}, measure ${fmtMeasure(m)}, worker hook ${byWorker ? JSON.stringify(byWorker.res) : "none"}`);
+      if (before.rs !== 0 || !before.paused || aPlays.paused) return `setup failed: B ${JSON.stringify(before)}, A paused ${aPlays.paused}`;
+      if (b.paused || b.playingAt == null) return "setup failed: the click did not start B";
+      if (at == null) return "BUG: the press did not take the player that was without metadata, it plays at the site's own level while the other clip sounds";
+      if (at > b.playingAt) return `BUG: B was hooked ${Math.round(at - b.playingAt)} ms after it started to play`;
+      if (byWorker) return "BUG: the worker's engage hooked B, so it played at the site's own level until then";
+      if (held !== "late" || !levelIn(m)) return `BUG: B is not the clip the frame holds at the level (held ${held}, measure ${fmtMeasure(m)})`;
+      return true;
+    } finally {
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // A player in a sub-frame that is told to play before its media arrives, on a tab with a level
+  // whose restore pass starts with the player. No pass arms a sub-frame. The file's bytes come
+  // 1.95 s and 2.3 s after the play. The pass's engage takes no hook on the player and answers
+  // ok, which arms the frame, and the frame hooks the player at its loadedmetadata, before it
+  // plays, with the level on it.
+  async s106o_subframe_start_without_metadata_is_hooked_before_it_plays(ctx) {
+    const one = async (delay) => {
+      const mark = `s106=o${delay}`;
+      const page = await newLatePage(ctx.browser, ctx.port, `eager=plain&late=none&${mark}`);
+      let tabId = null;
+      try {
+        tabId = await tabIdByUrl(ctx.sw, mark);
+        const inner = page.frames().find((f) => f.url().includes("&eager"));
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await sleep(300);
+        const fid = await frameIdNow(ctx.sw, tabId, "x-feed.html?plain");
+        if (!inner || fid == null) return `setup failed (bytes after ${delay} ms): no player frame (${fid})`;
+        await tapFrameInstall(ctx.sw, tabId, fid);
+        await swClearSpy(ctx.sw);
+        await ctx.sw.evaluate((t) => sset(TABGAIN(t), 0.05), tabId);
+        const id = await inner.evaluate((delay) => {
+          const id = window.feed.addSrc(`/clip.wav?len=3000&sound=1&ms=${delay}&t=${Date.now()}${Math.random()}`);
+          const v = document.getElementById(id);
+          v.addEventListener("playing", (e) => { if (v.__pl == null) v.__pl = e.timeStamp; });
+          v.addEventListener("loadedmetadata", (e) => { v.__lm = e.timeStamp; });
+          v.__start = performance.now();
+          return id;
+        }, delay);
+        await ctx.sw.evaluate((t) => { kickRestore(t, false); }, tabId);
+        await sleep(delay + 1200);
+        await waitIdle(ctx.sw, tabId, 20000, 1000);
+        const ev = await inner.evaluate((id) => { const v = document.getElementById(id); return { start: v.__start, lm: v.__lm, pl: v.__pl }; }, id);
+        const hook = await tapFrameAt(ctx.sw, tabId, fid, id);
+        const engages = await engageAnswers(ctx.sw, tabId);
+        const mode = await swGetMode(ctx.sw, tabId);
+        const m = await measureFrame(ctx.sw, tabId, fid);
+        const rel = (x) => (x == null ? "never" : `${Math.round(x - ev.start)} ms`);
+        ctx.note(`bytes after ${delay} ms: metadata ${rel(ev.lm)} after the start, playing ${rel(ev.pl)}, source node ${hook ? `${rel(hook.at)} (readyState ${hook.rs})` : "none"}, engages ${JSON.stringify(engages)}, mode ${JSON.stringify(mode)}, measure ${fmtMeasure(m)}`);
+        if (ev.lm == null || ev.pl == null || ev.lm - ev.start < delay - 300) return `setup failed (bytes after ${delay} ms): the player did not get its metadata that late and play (${JSON.stringify(ev)})`;
+        if (!engages.length) return `setup failed (bytes after ${delay} ms): no engage of a pass met the player`;
+        if (!hook) return `BUG (bytes after ${delay} ms): the player in the sub-frame was never hooked`;
+        if (hook.rs < 1) return `BUG (bytes after ${delay} ms): the player was hooked before it had metadata`;
+        if (hook.at > ev.pl) return `BUG (bytes after ${delay} ms): the player in the sub-frame played ${Math.round(hook.at - ev.pl)} ms at the site's own level before it was hooked (engages ${JSON.stringify(engages)})`;
+        if (!mode || mode.mode !== "element" || mode.frameId !== fid || !levelIn(m)) return `BUG (bytes after ${delay} ms): the tab is not in element mode on the player's frame with the level there (mode ${JSON.stringify(mode)}, measure ${fmtMeasure(m)})`;
+        return true;
+      } finally { await closeLatePage(ctx.sw, page, tabId); }
+    };
+    const failed = [];
+    for (const delay of [1950, 2300]) {
+      const r = await one(delay);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // A click on a second player while a start stays without metadata. A player of the page is told
+  // to play a file whose bytes come after 30 s, a second player sits paused, and a restore pass
+  // starts. The pass's engage picks the started player, takes no hook on it and answers at once,
+  // so no command is in flight in the frame. The user clicks the second player 1 s into the
+  // pass: the press takes it, and it is hooked before it plays.
+  async s106p_click_beside_a_start_without_metadata_is_hooked_before_it_plays(ctx) {
+    const page = await newFeedPage(ctx.browser, ctx.port);
+    const tabId = await tabIdOf(ctx.sw, ctx.port);
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      await tapInstall(ctx.sw, tabId);
+      const ids = await page.evaluate(() => {
+        const stuck = window.feed.addSrc(`/clip.wav?len=3000&sound=1&ms=30000&t=${Date.now()}${Math.random()}`);
+        const b = window.feed.addPaused();
+        const v = document.getElementById(b);
+        v.addEventListener("play", (e) => { if (v.__play == null) v.__play = e.timeStamp; });
+        v.addEventListener("playing", (e) => { if (v.__pl == null) v.__pl = e.timeStamp; });
+        return { stuck, b };
+      });
+      await sleep(2600); // the insertion's churn drains
+      await waitIdle(ctx.sw, tabId, 10000, 1000);
+      const before = await page.evaluate((i) => { const s = document.getElementById(i.stuck), b = document.getElementById(i.b); return { stuck: { paused: s.paused, rs: s.readyState }, b: { paused: b.paused, rs: b.readyState } }; }, ids);
+      const pos = await page.evaluate((i) => window.feed.point(i), ids.b);
+      await sleep(300);
+      await swClearSpy(ctx.sw);
+      const t0 = Date.now();
+      await ctx.sw.evaluate(async (t) => { await sset(TABGAIN(t), 0.05); kickRestore(t, false); }, tabId);
+      await sleep(Math.max(0, 1000 - (Date.now() - t0)));
+      const clickedAt = Date.now() - t0;
+      await page.mouse.click(pos.x, pos.y);
+      await sleep(2500);
+      const ev = await page.evaluate((i) => { const b = document.getElementById(i); return { play: b.__play, pl: b.__pl }; }, ids.b);
+      const at = await tapAt(ctx.sw, tabId, ids.b);
+      const atStuck = await tapAt(ctx.sw, tabId, ids.stuck);
+      const sent = (await swSpyLog(ctx.sw)).filter((e) => e.cmd === "engage" && e.tabId === tabId).map((e) => e.t - t0);
+      const engages = await engageAnswers(ctx.sw, tabId);
+      ctx.note(`before ${JSON.stringify(before)}, click ${clickedAt} ms after the pass started, engages answered ${JSON.stringify(engages)} ${JSON.stringify(sent)} ms after it, the started player's source node ${atStuck == null ? "none" : "made"}, the clicked player: playing ${ev.pl == null ? "never" : `${Math.round(ev.pl - ev.play)} ms after its play event`}, source node ${at == null ? "none" : `${Math.round(ev.pl - at)} ms before it played`}`);
+      if (before.stuck.paused || before.stuck.rs !== 0 || !before.b.paused) return `setup failed: the players are not as the scenario needs them (${JSON.stringify(before)})`;
+      if (ev.pl == null) return "setup failed: the click did not start the second player";
+      if (atStuck != null) return "BUG: the pass hooked the player that has no metadata";
+      if (at == null) return `BUG: the clicked player was not hooked within 2.5 s of the click (engages ${JSON.stringify(engages)})`;
+      if (at > ev.pl) return `BUG: the clicked player played ${Math.round(at - ev.pl)} ms at the site's own level, a command was in flight in the frame when the pointer went down (engages ${JSON.stringify(engages)} answered ${JSON.stringify(sent)} ms after the pass started, click after ${clickedAt} ms)`;
+      return true;
+    } finally {
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // An idle player whose media has not loaded: a hookable file with preload none, so the element
+  // is paused and has no metadata. A restore pass meets it, once in the top frame and once in a
+  // sub-frame. The pass takes no hook on it (the click that starts such a player can put other
+  // media into it first), and its engage's answer leaves the frame armed. A trusted click then
+  // starts the player, and the frame hooks it at its loadedmetadata, before it plays, with the
+  // level on it.
+  async s106q_idle_player_without_metadata_is_hooked_at_its_start(ctx) {
+    const top = async () => {
+      const page = await newUnlockPage(ctx.browser, ctx.port, "idle=cors&preload=none&s106=q1");
+      const tabId = await tabIdByUrl(ctx.sw, "s106=q1");
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await tapInstall(ctx.sw, tabId);
+        await swClearSpy(ctx.sw);
+        const before = await playerState(page);
+        await ctx.sw.evaluate(async (t) => { await sset(TABGAIN(t), 0.05); kickRestore(t, false); }, tabId);
+        await sleep(300);
+        const ended = await waitIdle(ctx.sw, tabId, 15000, 1000);
+        const idleAt = await tapAt(ctx.sw, tabId, "player");
+        const engages = await engageAnswers(ctx.sw, tabId);
+        await playerClick(page);
+        await playerPlays(page, "cors", 5000);
+        await sleep(600);
+        const at = await tapAt(ctx.sw, tabId, "player");
+        const log = await playerLog(page);
+        const playing = log.find((e) => e.ev === "playing");
+        const m = await measureTop(ctx.sw, tabId);
+        const mode = await swGetMode(ctx.sw, tabId);
+        ctx.note(`top frame: idle at ${JSON.stringify({ paused: before.paused, rs: before.rs })}, the pass ended ${ended} with engages ${JSON.stringify(engages)}, source node while idle ${idleAt == null ? "none" : "MADE"}, after the click ${at == null ? "none" : `${shownAtHook(log, at)}${playing ? `, ${Math.round(playing.t - at)} ms before the playing event` : ""}`}, mode ${JSON.stringify(mode)}, measure ${fmtMeasure(m)}`);
+        if (!before.paused || before.rs !== 0) return `setup failed (top frame): the player is not idle without metadata (${JSON.stringify(before)})`;
+        if (!ended || !engages.length) return `setup failed (top frame): no pass met the player (${JSON.stringify(engages)})`;
+        if (idleAt != null) return "BUG (top frame): the pass hooked the idle player before it had shown its media, so media its click loads from another origin plays without sound";
+        if (!playing) return "setup failed (top frame): the click did not start the player";
+        if (at == null) return "BUG (top frame): the player was never hooked";
+        const shown = log.filter((e) => e.t <= at).pop();
+        if (!shown || shown.rs < 1) return `BUG (top frame): the player was hooked before it had metadata (${shownAtHook(log, at)})`;
+        if (at > playing.t) return `BUG (top frame): the player played ${Math.round(at - playing.t)} ms at the site's own level before it was hooked`;
+        if (!mode || mode.mode !== "element" || mode.frameId !== 0 || !levelIn(m)) return `BUG (top frame): the tab is not in element mode with the level on the player (mode ${JSON.stringify(mode)}, measure ${fmtMeasure(m)})`;
+        return true;
+      } finally {
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const sub = async () => {
+      const mark = "s106=q2";
+      const page = await newLatePage(ctx.browser, ctx.port, `eager=plain&late=none&${mark}`);
+      let tabId = null;
+      try {
+        tabId = await tabIdByUrl(ctx.sw, mark);
+        const inner = page.frames().find((f) => f.url().includes("&eager"));
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await sleep(300);
+        const fid = await frameIdNow(ctx.sw, tabId, "x-feed.html?plain");
+        if (!inner || fid == null) return `setup failed (sub-frame): no player frame (${fid})`;
+        await tapFrameInstall(ctx.sw, tabId, fid);
+        await inner.evaluate(() => {
+          const v = document.createElement("video");
+          v.id = "idle";
+          v.preload = "none";
+          v.loop = true;
+          v.style.cssText = "width:560px;height:315px;display:block;background:#000";
+          v.src = `/clip.wav?len=3000&sound=1&ms=0&t=${Date.now()}${Math.random()}`;
+          v.addEventListener("click", () => { v.play().catch(() => {}); });
+          v.addEventListener("play", (e) => { if (v.__play == null) v.__play = e.timeStamp; });
+          v.addEventListener("playing", (e) => { if (v.__pl == null) v.__pl = e.timeStamp; });
+          v.addEventListener("loadedmetadata", (e) => { v.__lm = e.timeStamp; });
+          document.getElementById("feed").appendChild(v);
+        });
+        await sleep(2600); // the insertion's churn drains
+        await waitIdle(ctx.sw, tabId, 10000, 1000);
+        await swClearSpy(ctx.sw);
+        const before = await inner.evaluate(() => { const v = document.getElementById("idle"); return { paused: v.paused, rs: v.readyState }; });
+        await ctx.sw.evaluate(async (t) => { await sset(TABGAIN(t), 0.05); kickRestore(t, false); }, tabId);
+        await sleep(300);
+        const ended = await waitIdle(ctx.sw, tabId, 20000, 1000);
+        const idleHook = await tapFrameAt(ctx.sw, tabId, fid, "idle");
+        const engages = await engageAnswers(ctx.sw, tabId);
+        await clickInFrame(page, inner, "idle");
+        await sleep(2000);
+        await waitIdle(ctx.sw, tabId, 15000, 1000);
+        const ev = await inner.evaluate(() => { const v = document.getElementById("idle"); return { play: v.__play, lm: v.__lm, pl: v.__pl }; });
+        const hook = await tapFrameAt(ctx.sw, tabId, fid, "idle");
+        const mode = await swGetMode(ctx.sw, tabId);
+        const m = await measureFrame(ctx.sw, tabId, fid);
+        ctx.note(`sub-frame: idle at ${JSON.stringify(before)}, the pass ended ${ended} with engages ${JSON.stringify(engages)}, source node while idle ${idleHook ? "MADE" : "none"}, after the click ${hook && ev.pl != null ? `${Math.round(hook.at - ev.lm)} ms after its metadata and ${Math.round(ev.pl - hook.at)} ms before the playing event` : "none"}, mode ${JSON.stringify(mode)}, measure ${fmtMeasure(m)}`);
+        if (!before.paused || before.rs !== 0) return `setup failed (sub-frame): the player is not idle without metadata (${JSON.stringify(before)})`;
+        if (!ended || !engages.length) return `setup failed (sub-frame): no pass met the player (${JSON.stringify(engages)})`;
+        if (idleHook) return "BUG (sub-frame): the pass hooked the idle player before it had shown its media, so media its click loads from another origin plays without sound";
+        if (ev.pl == null) return "setup failed (sub-frame): the click did not start the player";
+        if (!hook) return "BUG (sub-frame): the player was never hooked";
+        if (hook.rs < 1) return "BUG (sub-frame): the player was hooked before it had metadata";
+        if (hook.at > ev.pl) return `BUG (sub-frame): the player played ${Math.round(hook.at - ev.pl)} ms at the site's own level before it was hooked, the pass left its frame without the level (engages ${JSON.stringify(engages)})`;
+        if (!mode || mode.mode !== "element" || mode.frameId !== fid || !levelIn(m)) return `BUG (sub-frame): the tab is not in element mode on the player's frame with the level there (mode ${JSON.stringify(mode)}, measure ${fmtMeasure(m)})`;
+        return true;
+      } finally { await closeLatePage(ctx.sw, page, tabId); }
+    };
+    const failed = [];
+    for (const kind of [top, sub]) {
+      const r = await kind();
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // The unlock sequence on a player that sits idle with a hookable source and no metadata (the
+  // tone as a file with CORS, preload none) on a site with a saved level. The pass takes no hook
+  // on the idle element. The click then plays the silent clip of 46 ms and the tone from the
+  // second origin in it: no source node is ever made, and the media keeps its sound (see
+  // unlockWithSavedLevel).
+  async s106r_unlock_clip_on_an_idle_hookable_player_gets_no_hook(ctx) {
+    return unlockWithSavedLevel(ctx, "idle=cors&preload=none&", "s106=r");
+  },
+
+  // Short sounds on a tab with a level: a page that plays a tone of 400 ms from four AUDIO
+  // elements it keeps (short-sounds.html). Such a clip is hookable and the short rule holds it
+  // back, so nothing the worker could do reaches it, and its play wakes no pass. Four times,
+  // each with 8 sounds, one every 500 ms, that bring no ping, no pass and no engage.
+  // The level comes from a restore pass, which finds nothing to hook and ends. The level comes
+  // from a slider move (the harness stubs the capture): the tab is in capture mode, and after the
+  // sounds the record of that mode is still there. On an armed frame the sounds start muted and
+  // are unmuted while they play. And on an armed frame each sound loads its element again before
+  // it plays, so its play comes without metadata and its second look finds the short clip.
+  async s106s_short_sounds_start_no_pass(ctx) {
+    const kinds = { "level from a restore pass": "pool=4&len=400", "level from a slider move": "pool=4&len=400", "unmuted while playing": "pool=4&len=400&unmute=120", "loaded again before each play": "pool=4&len=400&reload=1" };
+    const one = async (kind) => {
+      const mark = `s106=s${Object.keys(kinds).indexOf(kind) + 1}`;
+      const page = await ctx.browser.newPage();
+      let tabId = null, restore = null;
+      try {
+        await page.goto(`http://127.0.0.1:${ctx.port}/short-sounds.html?${kinds[kind]}&${mark}`, { waitUntil: "load" });
+        await page.waitForFunction(() => window.soundsReady === true && window.sounds.ready(), { timeout: 8000 });
+        tabId = await tabIdByUrl(ctx.sw, mark);
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await tapInstall(ctx.sw, tabId);
+        let first = null;
+        if (kind === "level from a restore pass") {
+          await ctx.sw.evaluate(async (t) => { await sset(TABGAIN(t), 0.05); kickRestore(t, false); }, tabId);
+          await sleep(300);
+          first = { ended: await waitIdle(ctx.sw, tabId, 20000, 1000) };
+        } else if (kind === "level from a slider move") {
+          await stubCapture(ctx.sw, tabId);
+          first = await raced(swSetGain(ctx.sw, tabId, 0.05), 9000);
+          await waitIdle(ctx.sw, tabId, 20000, 1000);
+        } else {
+          const a = await armAlone(ctx, tabId, 0.05);
+          restore = a.restore;
+          first = a.armed;
+        }
+        const mode0 = await swGetMode(ctx.sw, tabId);
+        await swClearSpy(ctx.sw);
+        // counts the tab's passes from here on
+        await ctx.sw.evaluate((t) => {
+          const st = globalThis.__s106s = { pass: restoreAfterLoad, passes: 0 };
+          restoreAfterLoad = (id, ...rest) => { if (id === t) st.passes++; return st.pass(id, ...rest); };
+        }, tabId);
+        await page.evaluate(() => window.sounds.run(500, 8));
+        await sleep(1000); // the last sound has ended, and a ping for it has left the page
+        const quiet = await waitIdle(ctx.sw, tabId, 30000, 1200);
+        const log = (await swSpyLog(ctx.sw)).filter((e) => e.tabId === tabId);
+        const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+        const passes = await ctx.sw.evaluate(() => globalThis.__s106s.passes);
+        const engages = log.filter((e) => e.cmd === "engage").length, probes = log.filter((e) => e.cmd === "probe").length;
+        const mode = await swGetMode(ctx.sw, tabId);
+        const seen = await page.evaluate(() => window.sounds.seen());
+        const hooked = await asContentScript(ctx.sw, tabId, () => (window.__tap ? [...window.__tap.at.keys()] : []));
+        ctx.note(`${kind}: first ${JSON.stringify(first)}, mode then ${JSON.stringify(mode0)}, ${seen.plays} sounds (${seen.without} of their play events without metadata, ${seen.unmutes} unmutes) brought ${pings} ping(s), ${passes} pass(es), ${probes} probe(s) and ${engages} engage(s), quiet ${quiet}, source nodes ${JSON.stringify(hooked)}, mode ${JSON.stringify(mode)}`);
+        if (seen.plays < 8) return `setup failed (${kind}): only ${seen.plays} sounds played`;
+        if (kind === "level from a restore pass" && !first.ended) return `setup failed (${kind}): the first pass did not end`;
+        if (kind === "level from a slider move" && (first === HUNG || first.mode !== "capture" || !mode0 || mode0.mode !== "capture")) return `setup failed (${kind}): the slider move did not end in capture mode (${JSON.stringify(first)}, mode ${JSON.stringify(mode0)})`;
+        if ((kind === "unmuted while playing" || kind === "loaded again before each play") && (!first || !first.running)) return `setup failed (${kind}): the frame is not armed (${JSON.stringify(first)})`;
+        if (kind === "unmuted while playing" && seen.unmutes < 8) return `setup failed (${kind}): only ${seen.unmutes} sounds were unmuted`;
+        if (kind === "loaded again before each play" && seen.without < 6) return `setup failed (${kind}): only ${seen.without} of ${seen.plays} play events came without metadata`;
+        if (hooked.length) return `BUG (${kind}): a sound of 0.4 s that does not loop was hooked (${JSON.stringify(hooked)})`;
+        if (pings || passes || engages) return `BUG (${kind}): ${seen.plays} short sounds brought ${pings} ping(s), ${passes} pass(es), ${probes} probe(s) and ${engages} engage(s), where nothing the worker does reaches such a sound`;
+        if (kind === "level from a slider move" && (!mode || mode.mode !== "capture")) return `BUG (${kind}): the record of capture mode is gone after the sounds (${JSON.stringify(mode)})`;
+        return true;
+      } finally {
+        await ctx.sw.evaluate(() => {
+          const st = globalThis.__s106s;
+          if (!st) return;
+          restoreAfterLoad = st.pass;
+          delete globalThis.__s106s;
+        }).catch(() => {});
+        if (restore) await restore();
+        await unstubCapture(ctx.sw).catch(() => {});
+        if (tabId != null) await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const kind of Object.keys(kinds)) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // The first length a source reports decides whether a short length is a clip or a player whose
+  // length is still to come. Seven times, each on a frame that is not armed, with the worker's
+  // passes held back and an engage sent the way the worker sends it while the media plays.
+  // A silent MP3 of 0.99 s whose tag names 2 frames reports 0.05 s at its loadedmetadata and
+  // about 0.97 s before its first sample: its first length is above 0, so it stays a short clip
+  // however far it has played, and the engage refuses it. A Media Source player that sets its
+  // length to 0 and appends 250 ms every 250 ms: its first length is 0, so the engage hooks it
+  // once it has played 0.1 s, while its length is still under 1.5 s. And an element that showed
+  // such a source of length 0 and then gets a clip of 1.2 s: the clip's own first length counts,
+  // and the engage refuses it. The growing player once more inside an open shadow root, whose
+  // metadata only a listener on that root hears. And a Media Source player whose length reads 0
+  // until its media comes 1.5 s later, met by an engage before it has played: the engage refuses
+  // it and notes it, and once the length is real the frame tells the worker with a ping. The clip
+  // after a source of length 0 once more with the element taken out of the page while it loads,
+  // so the frame hears nothing of the new source: the first length belongs to the source it was
+  // read from, and the engage refuses the clip. And the growing player whose metadata is there
+  // before the content script, holding 1.2 s of media: the first look of the engage reads length 0
+  // and the engage hooks it.
+  async s106t_first_length_tells_a_growing_player_from_a_clip(ctx) {
+    const kinds = {
+      "MP3 that reports less than it holds": "then=none", "length that grows from zero": "mse=live&step=250", "clip after a source of length 0": "mse=zero&gap=30000",
+      "shadow root, length that grows from zero": "shadow=1&mse=live&step=250", "length 0 until its media comes": "mse=zero&gap=1500",
+      "clip after a source of length 0, loaded out of the page": "mse=zero&gap=30000", "length that grows from zero, metadata before the script": "mse=live&step=250&pre=1&record=1200",
+    };
+    const one = async (kind) => {
+      const mark = `s106=t${Object.keys(kinds).indexOf(kind) + 1}`;
+      const page = await newUnlockPage(ctx.browser, ctx.port, `${kinds[kind]}&${mark}`);
+      const tabId = await tabIdByUrl(ctx.sw, mark);
+      let restore = null;
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        restore = await dropPasses(ctx.sw, tabId);
+        await tapInstall(ctx.sw, tabId);
+        let zero = null;
+        if (kind === "MP3 that reports less than it holds") {
+          await page.evaluate(() => {
+            // MPEG-1 Layer III, 128 kbit/s, 44.1 kHz, mono: 417 bytes and 1152 samples a frame.
+            // Frames of zeroes after the header decode to silence. The first frame carries a
+            // Xing tag that names 2 frames.
+            const frames = 38, claimed = 2, size = 417, out = new Uint8Array(size * (frames + 1));
+            for (let i = 0; i <= frames; i++) { const o = i * size; out[o] = 0xff; out[o + 1] = 0xfb; out[o + 2] = 0x90; out[o + 3] = 0xc4; }
+            out.set([0x58, 0x69, 0x6e, 0x67, 0, 0, 0, 1, 0, 0, 0, claimed], 4 + 17);
+            const v = document.getElementById("player");
+            v.src = URL.createObjectURL(new Blob([out], { type: "audio/mpeg" }));
+            v.play().catch(() => {});
+          });
+        } else {
+          await page.evaluate(() => { window.player.start(); });
+        }
+        if (kind.startsWith("clip after a source of length 0")) {
+          await page.waitForFunction(() => window.player.state().rs >= 1, { timeout: 5000 }).catch(() => {});
+          zero = await playerState(page);
+          await page.evaluate(async (out) => {
+            const v = document.getElementById("player");
+            const home = v.parentNode;
+            // out of the page, no listener of the frame hears the element
+            if (out) v.remove();
+            v.loop = false;
+            v.src = `/clip.wav?len=1200&sound=1&ms=0&t=${Date.now()}${Math.random()}`;
+            if (out) {
+              await new Promise((r) => v.addEventListener("loadedmetadata", r, { once: true }));
+              home.appendChild(v);
+            }
+            v.play().catch(() => {});
+          }, kind.endsWith("out of the page"));
+          await page.waitForFunction(() => { const st = window.player.state(); return st.src === "file" && st.ct > 0.3; }, { timeout: 5000 }).catch(() => {});
+        } else if (kind === "length 0 until its media comes") {
+          await page.waitForFunction(() => window.player.state().rs >= 1, { timeout: 5000 }).catch(() => {});
+          await sleep(450); // the ping of the play has left the page
+          await swClearSpy(ctx.sw);
+        } else {
+          await page.waitForFunction(() => { const st = window.player.state(); return !st.paused && st.ct > 0.3; }, { timeout: 8000 }).catch(() => {});
+        }
+        const before = await playerState(page);
+        const res = await raced(ctx.sw.evaluate((t) => engageFrame(t, 0, { cmd: "engage", gain: 0.05, useLimiter: true }), tabId), 8000);
+        const after = await playerState(page);
+        const at = await tapAt(ctx.sw, tabId, "player");
+        const log = await playerLog(page);
+        const lm = log.filter((e) => e.ev === "loadedmetadata").pop();
+        const m = res && res !== HUNG && res.ok ? await measureTop(ctx.sw, tabId) : null;
+        ctx.note(`${kind}: first length ${lm ? +lm.dur.toFixed(3) : "?"} s at loadedmetadata${zero ? ` (the source before it ${zero.dur} s)` : ""}, engage sent at ${JSON.stringify({ dur: +before.dur.toFixed(3), ct: before.ct, paused: before.paused, ended: before.ended })}, answer ${res === HUNG ? "none" : JSON.stringify(res)}, source node ${at == null ? "none" : shownAtHook(log, at)}${m ? `, measure ${fmtMeasure(m)}` : ""}`);
+        if (res === HUNG) return `BUG (${kind}): the engage did not answer within 8 s`;
+        if (kind === "length 0 until its media comes") {
+          await page.waitForFunction(() => window.player.state().dur > 1.5, { timeout: 5000 }).catch(() => {});
+          await sleep(700);
+          const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+          const st = await playerState(page);
+          ctx.note(`${kind}: ${pings} ping(s) once the length read ${+st.dur.toFixed(3)} s`);
+          if (!lm || lm.dur !== 0 || before.dur !== 0 || before.ct !== 0 || before.paused || !(st.dur > 1.5)) return `setup failed (${kind}): the player was not started with a length of 0 at the engage and a real one later (${JSON.stringify(before)}, then ${JSON.stringify(st)})`;
+          if (at != null || (res && res.ok)) return `BUG (${kind}): the engage hooked a player that had not played and showed no length (${JSON.stringify(res)})`;
+          if (!res || res.reason !== "unshown") return `BUG (${kind}): the engage answered ${JSON.stringify(res)}, not the refusal for media that has not shown itself`;
+          if (!pings) return `BUG (${kind}): the frame sent no ping once the refused player showed its length, so no pass comes for it`;
+          return true;
+        }
+        if (!lm || before.paused || before.ended || !(before.ct > 0.1) || !(before.dur < 1.5) || (!kind.includes("length that grows from zero") && !(after.dur < 1.5))) return `setup failed (${kind}): the media was not playing past 0.1 s with a length under 1.5 s at the engage (${JSON.stringify(before)}, then ${JSON.stringify(after)})`;
+        if (kind.includes("length that grows from zero")) {
+          if (lm.dur !== 0) return `setup failed (${kind}): the first length reads ${lm.dur}, not 0`;
+          if (!res || !res.ok || at == null) return `BUG (${kind}): the engage answered ${JSON.stringify(res)} for a player whose first length is 0 and that has played ${before.ct} s, so it stays at the site's own level until its length passes 1.5 s`;
+          if (!levelIn(m)) return `BUG (${kind}): the level is not on the player (${fmtMeasure(m)})`;
+          return true;
+        }
+        if (kind === "MP3 that reports less than it holds" && !(lm.dur > 0 && lm.dur < 0.2 && before.dur > 0.5)) return `setup failed (${kind}): the file reports ${lm.dur} s first and ${before.dur} s later, not less than it holds`;
+        if (kind.startsWith("clip after a source of length 0") && (!zero || zero.dur !== 0 || !(lm.dur > 1))) return `setup failed (${kind}): the source before the clip reads ${zero && zero.dur} s and the clip ${lm.dur} s`;
+        if (at != null || (res && res.ok)) return `BUG (${kind}): the engage hooked a clip of ${+before.dur.toFixed(3)} s that does not loop, ${before.ct} s into it (${at == null ? JSON.stringify(res) : shownAtHook(log, at)}), so media the page loads into the element later can lose its sound`;
+        if (!res || res.reason !== "unshown") return `BUG (${kind}): the engage answered ${JSON.stringify(res)}, not the refusal for media that has not shown itself`;
+        return true;
+      } finally {
+        if (restore) await restore();
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const kind of Object.keys(kinds)) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // The page moves the player into a closed shadow root between its play and its metadata: the
+  // tone as a file answered after 700 ms, started by script on an armed frame, and moved 100 ms
+  // later. The frame's listeners reach no closed root, so the second look hangs on the element
+  // itself: the player is hooked at its loadedmetadata, before it plays, and its first 150 ms
+  // are at the level.
+  async s106u_player_moved_into_a_closed_root_before_its_metadata_is_hooked(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "then=cors&hold=700&s106=u");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=u");
+    try {
+      const r = await recordedStart(ctx, page, tabId, () => page.evaluate(() => {
+        window.player.start();
+        setTimeout(() => {
+          const v = document.getElementById("player");
+          const host = document.createElement("div");
+          const root = host.attachShadow({ mode: "closed" });
+          document.getElementById("stage").appendChild(host);
+          root.appendChild(v);
+          window.movedAt = performance.now();
+        }, 100);
+      }));
+      if (typeof r === "string") return r;
+      const play = r.log.find((e) => e.ev === "play"), lm = r.log.find((e) => e.ev === "loadedmetadata");
+      const movedAt = await page.evaluate(() => window.movedAt);
+      ctx.note(`play event at readyState ${play && play.rs}, moved into the closed root ${movedAt != null && lm ? Math.round(lm.t - movedAt) : "?"} ms before its metadata, source node ${r.where}, first 150 ms before the gain ${r.h && r.h.pre} and after it ${r.h && r.h.post}, ratio ${r.ratio}`);
+      if (!play || play.rs !== 0 || !lm || movedAt == null || !(movedAt < lm.t) || r.state.paused) return `setup failed: the player was not moved between its play and its metadata, or does not play (${JSON.stringify(r.state)})`;
+      return atLevelFromTheStart(r, "the player moved into a closed root");
+    } finally {
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // A start without metadata on an armed frame wakes no pass. The player's element has the tone
+  // as a file from the second origin with CORS, from a server that takes 300 ms for every
+  // answer. The page loads the element again and tells it to play: no source is written and
+  // nothing is put into the page, so the play event, which comes without metadata, is the only
+  // signal there is. The frame hooks the element at its loadedmetadata, before it plays, and
+  // sends the worker no ping meanwhile.
+  async s106v_start_without_metadata_on_an_armed_frame_sends_no_ping(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "idle=cors&hold=300&s106=v");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=v");
+    let restore = null;
+    try {
+      await page.waitForFunction(() => window.player.state().rs >= 1, { timeout: 5000 }).catch(() => {});
+      const a = await armAlone(ctx, tabId, 0.05, () => tapInstall(ctx.sw, tabId));
+      restore = a.restore;
+      await sleep(400);
+      const before = (await playerLog(page)).length;
+      await swClearSpy(ctx.sw);
+      await page.evaluate(() => { const v = document.getElementById("player"); v.load(); v.play().catch(() => {}); });
+      const plays = await playerPlays(page, "cors", 5000);
+      await sleep(1200); // a ping would have left the page by then
+      const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = (await playerLog(page)).slice(before);
+      const play = log.find((e) => e.ev === "play"), playing = log.find((e) => e.ev === "playing");
+      ctx.note(`arm ${JSON.stringify(a.armed)}, play event at readyState ${play && play.rs}, source node ${at == null ? "none" : `${shownAtHook(log, at)}${playing ? `, ${Math.round(playing.t - at)} ms before the playing event` : ""}`}, ${pings} ping(s)`);
+      if (!a.armed || !a.armed.running) return `setup failed: the frame is not armed (${JSON.stringify(a.armed)})`;
+      if (!plays || !play || play.rs !== 0 || !playing) return `setup failed: the play event did not come without metadata, or the element does not play (${JSON.stringify(play)})`;
+      if (at == null) return "BUG: the frame did not hook the element once it had its metadata";
+      if (at > playing.t) return `BUG: the element was hooked ${Math.round(at - playing.t)} ms after it started to play`;
+      if (pings) return `BUG: the start without metadata sent the worker ${pings} ping(s), although the frame takes the element at its metadata and nothing sounds until then`;
+      return true;
+    } finally {
+      if (restore) await restore();
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // An element this frame has hooked keeps its hook through a short clip. The player plays the
+  // tone and holds the tab's level in element mode. Then the page puts a clip of 1.4 s that does
+  // not loop into the same element. A slider move while that clip plays stays in element mode
+  // and moves the level on the hook the frame holds (the harness stubs the capture, so a refusal
+  // would end in capture mode): the rule for a fresh hook does not hold back an element whose
+  // one hook is spent.
+  async s106w_held_element_keeps_its_hook_through_a_short_clip(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "then=ok&s106=w");
+    const tabId = await tabIdByUrl(ctx.sw, "s106=w");
+    try {
+      await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+      await tapInstall(ctx.sw, tabId);
+      await stubCapture(ctx.sw, tabId);
+      await page.evaluate(() => { window.player.start(); });
+      await playerPlays(page, "blob", 5000);
+      const r1 = await raced(swSetGain(ctx.sw, tabId, 0.05), 9000);
+      await page.evaluate(() => {
+        const v = document.getElementById("player");
+        v.loop = false;
+        v.src = `/clip.wav?len=1400&sound=1&ms=0&t=${Date.now()}${Math.random()}`;
+        v.play().catch(() => {});
+      });
+      const plays = await playerPlays(page, "file", 3000);
+      const during = await playerState(page);
+      const r2 = await raced(swSetGain(ctx.sw, tabId, 0.2), 9000);
+      const lvl = await tapLevels(ctx.sw, tabId, "player", 200);
+      await waitIdle(ctx.sw, tabId, 12000, 1000);
+      const mode = await swGetMode(ctx.sw, tabId);
+      ctx.note(`first slider move ${JSON.stringify(r1)}, then a clip of ${during.dur} s in the same element (${JSON.stringify({ paused: during.paused, ct: during.ct })}), slider move ${r2 === HUNG ? "did not answer" : JSON.stringify(r2)}, gain at the node ${lvl ? lvl.gain : "none"}, mode ${JSON.stringify(mode)}`);
+      if (r1 === HUNG || r1.mode !== "element" || !r1.confirmed) return `setup failed: the player did not take the level in element mode (${JSON.stringify(r1)})`;
+      if (!plays || !(during.dur < 1.5)) return `setup failed: the short clip does not play in the player's element (${JSON.stringify(during)})`;
+      if (r2 === HUNG) return "BUG: the slider move did not answer within 9 s";
+      if (r2.mode !== "element") return `BUG: the slider move during a short clip in the element the frame holds answered ${JSON.stringify(r2)}, the rule for a fresh hook held back an element whose hook is spent`;
+      if (!lvl || Math.abs(lvl.gain - 0.2) > 0.03) return `BUG: the level did not move on the hook the frame holds (gain ${lvl ? lvl.gain : "none"}, not 0.2)`;
+      if (!mode || mode.mode !== "element") return `BUG: the tab left element mode (${JSON.stringify(mode)})`;
+      return true;
+    } finally {
+      await unstubCapture(ctx.sw);
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
+  },
+
+  // The answer for a pick without metadata beside a live capture. Such an answer is ok without a
+  // hook, and taken as element mode it would stop the capture, which may be the only thing that
+  // reaches what the element gets next. Three times, with the capture stubbed as on a tab whose
+  // popup was opened.
+  // The unlock sequence under a capture: the media from the second origin plays under a live
+  // capture, the note of it is aged past its two minutes, and the player starts once more,
+  // with its unlock clip from a server that answers after 1.2 s. The pass's engage meets the
+  // element without metadata. The capture is never stopped, and the media that follows the clip
+  // plays under it from its first moment.
+  // The same start with a slider move 300 ms into it, the worker's passes held back and the mode
+  // record gone, as a pass in flight leaves it: the slider move answers capture mode, and the
+  // capture is not stopped.
+  // Hookable media from a slow server under a live capture: the pass's engage leaves the capture
+  // and takes no hook, and the frame is not left armed beside the capture. Once the media has
+  // its metadata the frame pings, and the pass that follows hooks it and moves the tab to
+  // element mode, with the capture stopped then.
+  async s106x_pick_without_metadata_beside_a_live_capture_changes_nothing(ctx) {
+    const unlock = async (kind) => {
+      const slider = kind === "slider move in the unlock window";
+      const mark = `s106=x${slider ? 2 : 1}`;
+      const page = await newUnlockPage(ctx.browser, ctx.port, `idle=xo&clip=46&kind=file&hold=1200&then=xo&swap=playing&${mark}`);
+      const tabId = await tabIdByUrl(ctx.sw, mark);
+      let restore = null;
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await tapInstall(ctx.sw, tabId);
+        await stubCapture(ctx.sw, tabId);
+        await playerClick(page);
+        const first = await playerPlays(page, "xo", 8000);
+        const r0 = await raced(swSetGain(ctx.sw, tabId, 0.05), 9000);
+        await sleep(600);
+        await waitIdle(ctx.sw, tabId, 15000, 1200);
+        const before = await ctx.sw.evaluate(async (t) => ({ mode: await sget(TABMODE(t)), active: (await getActive()).includes(t), stops: globalThis.__stubCap.stops }), tabId);
+        // two minutes go by without a probe that hears the media: the note of it is too old
+        await ctx.sw.evaluate(async (t) => { const h = await sget(TABHEARD(t)); if (h) await sset(TABHEARD(t), { ...h, at: Date.now() - 130000 }); }, tabId);
+        if (slider) {
+          restore = await dropPasses(ctx.sw, tabId);
+          await ctx.sw.evaluate((t) => clearMode(t), tabId);
+        }
+        await swClearSpy(ctx.sw);
+        const t0 = Date.now();
+        await page.evaluate(() => { window.player.again(); });
+        let moved = null;
+        if (slider) {
+          await sleep(Math.max(0, 300 - (Date.now() - t0)));
+          const st = await playerState(page);
+          moved = { at: st, r: await raced(swSetGain(ctx.sw, tabId, 0.2), 9000) };
+        }
+        // what applies the level while the media from the second origin plays
+        let bare = 0, lastT = Date.now(), follows = false, record = null;
+        while (Date.now() - t0 < 4500) {
+          const live = await ctx.sw.evaluate(async (t) => (await getActive()).includes(t), tabId);
+          const st = await playerState(page);
+          const now = Date.now();
+          // the mode record while the clip still loads, after the pass has met it
+          if (st.src === "file" && now - t0 > 900 && now - t0 < 1150) record = (await swGetMode(ctx.sw, tabId)) || "none";
+          if (st.src === "xo" && !st.paused && st.rs >= 2) { follows = true; if (!live) bare += now - lastT; }
+          lastT = now;
+          await sleep(60);
+        }
+        await waitIdle(ctx.sw, tabId, 15000, 1200);
+        const end = await ctx.sw.evaluate(async (t) => ({ mode: await sget(TABMODE(t)), active: (await getActive()).includes(t), stops: globalThis.__stubCap.stops }), tabId);
+        const engages = await engageAnswers(ctx.sw, tabId);
+        const at = await tapAt(ctx.sw, tabId, "player");
+        const stops = end.stops - before.stops;
+        ctx.note(`${kind}: before the second start ${JSON.stringify({ mode: before.mode, live: before.active })}, ${moved ? `slider move at ${JSON.stringify({ src: moved.at.src, rs: moved.at.rs })} answers ${moved.r === HUNG ? "nothing" : JSON.stringify(moved.r)}, ` : ""}engages ${JSON.stringify(engages)}, mode record while the clip loaded ${JSON.stringify(record)}, ${stops} stop command(s) for the capture, the media after the clip played ${bare} ms with no capture live, source node ${at == null ? "none" : "made"}, end ${JSON.stringify({ mode: end.mode, live: end.active })}`);
+        if (!first || r0 === HUNG || r0.mode !== "capture" || !before.active) return `setup failed (${kind}): the tab is not in capture mode with the media from the second origin playing (${JSON.stringify(r0)})`;
+        if (!follows) return `setup failed (${kind}): the player did not get to its media after the clip`;
+        if (!engages.includes("waits")) return `setup failed (${kind}): no engage met the element without metadata (${JSON.stringify(engages)})`;
+        if (moved && moved.at.rs !== 0) return `setup failed (${kind}): the clip had its metadata at the slider move (${JSON.stringify(moved.at)})`;
+        if (at != null) return `BUG (${kind}): a source node was made on the player's element`;
+        if (moved && (moved.r === HUNG || moved.r.mode !== "capture")) return `BUG (${kind}): the slider move answered ${moved.r === HUNG ? "nothing" : JSON.stringify(moved.r)} beside a live capture, not capture mode (${stops} stop command(s) for the capture)`;
+        if (stops || bare) return `BUG (${kind}): the answer for a pick without metadata stopped the live capture (${stops} stop command(s)), and the media from the second origin played ${bare} ms with nothing on it`;
+        if (!slider && record == null) return `setup failed (${kind}): the mode record was not read while the clip loaded`;
+        if (!slider && record.mode !== "capture") return `BUG (${kind}): the capture is live and its record was not put back after the pass (${JSON.stringify(record)} while the clip loaded)`;
+        if (!end.active || !end.mode || end.mode.mode !== "capture") return `BUG (${kind}): the tab does not end in capture mode with its capture live (${JSON.stringify(end)})`;
+        return true;
+      } finally {
+        if (restore) await restore();
+        await unstubCapture(ctx.sw).catch(() => {});
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const hookable = async () => {
+      const kind = "hookable media from a slow server";
+      const page = await newUnlockPage(ctx.browser, ctx.port, "idle=xo&then=file&hold=1500&s106=x3");
+      const tabId = await tabIdByUrl(ctx.sw, "s106=x3");
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await tapInstall(ctx.sw, tabId);
+        await stubCapture(ctx.sw, tabId);
+        await recordCapture(ctx.sw, tabId, 0.05, false);
+        await swClearSpy(ctx.sw);
+        await page.evaluate(() => { window.player.start(); });
+        // the capture and the hook while the media loads and starts
+        let under = null;
+        const t0 = Date.now();
+        while (Date.now() - t0 < 5000) {
+          const live = await ctx.sw.evaluate(async (t) => (await getActive()).includes(t), tabId);
+          const at = await tapAt(ctx.sw, tabId, "player");
+          if (live && at != null && under == null) under = Date.now() - t0;
+          const mode = await swGetMode(ctx.sw, tabId);
+          if (!live && mode && mode.mode === "element" && at != null) break;
+          await sleep(80);
+        }
+        await waitIdle(ctx.sw, tabId, 15000, 1200);
+        const w = await waitMeasure(ctx.sw, tabId, levelIn, 3000);
+        const end = await ctx.sw.evaluate(async (t) => ({ mode: await sget(TABMODE(t)), active: (await getActive()).includes(t), stops: globalThis.__stubCap.stops }), tabId);
+        const engages = await engageAnswers(ctx.sw, tabId);
+        const at = await tapAt(ctx.sw, tabId, "player");
+        const log = await playerLog(page);
+        const lm = log.find((e) => e.ev === "loadedmetadata" && e.src === "file");
+        const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+        ctx.note(`${kind}: engages ${JSON.stringify(engages)}, ${pings} ping(s), source node ${at == null ? "none" : `${Math.round(at - (lm ? lm.t : at))} ms after the metadata`}, a hook under the live capture ${under == null ? "never" : `${under} ms after the start`}, ${end.stops} stop command(s) for the capture, end ${JSON.stringify({ mode: end.mode, live: end.active })}, measure ${fmtMeasure(w.m || w.last)}`);
+        if (!lm) return `setup failed (${kind}): the media did not get its metadata`;
+        if (engages[0] !== "waits") return `setup failed (${kind}): the first engage did not meet the element without metadata (${JSON.stringify(engages)})`;
+        if (under != null && (end.active || !end.mode || end.mode.mode !== "element")) return `BUG (${kind}): the frame took the media in the page while the capture is live (source node ${Math.round(at - lm.t)} ms after the metadata, end ${JSON.stringify({ mode: end.mode, live: end.active })}), so both gains apply`;
+        if (at == null || !end.mode || end.mode.mode !== "element" || end.active || !end.stops) return `BUG (${kind}): the tab did not move to element mode once the media had shown itself (source node ${at == null ? "none" : "made"}, end ${JSON.stringify({ mode: end.mode, live: end.active })}, ${end.stops} stop command(s) for the capture, ${pings} ping(s))`;
+        if (!w.m) return `BUG (${kind}): the level is not on the media in element mode (${fmtMeasure(w.last)})`;
+        return true;
+      } finally {
+        await unstubCapture(ctx.sw).catch(() => {});
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const run of [() => unlock("unlock clip under a capture"), () => unlock("slider move in the unlock window"), hookable]) {
+      const r = await run();
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // The answer without a hook for a pick without metadata is given only where a context runs,
+  // and the engage waits for the proof of that context. The scenario changes how the frame's
+  // contexts start, so its times say nothing about a context of the product. Three times, with
+  // the worker's passes held back and the engages sent the way the worker sends them.
+  // Metadata during the proof: each context starts suspended and takes 250 ms to run. The tone
+  // comes as a file answered after 640 ms, and one engage arrives 500 ms after its start. The
+  // engage answers ok without a hook once its context runs, one context is made, the metadata
+  // arrives while the engage is in flight, and the frame hooks the file when the engage is done.
+  // Two engages: the same contexts, the file answered after 4 s, two engages one right behind
+  // the other as in a slider drag. Both answer ok without a hook, and one context is made.
+  // No context runs: a context stays suspended whatever is asked of it, as in a document without
+  // user activation. The engage answers suspended and takes no hook, and the first trusted press
+  // in the page, beside the player, sends the ping of the gesture retry.
+  async s106y_answer_without_a_hook_needs_a_running_context(ctx) {
+    const one = async (kind) => {
+      const locked = kind === "no context runs", two = kind === "two engages";
+      const mark = `s106=y${locked ? 3 : two ? 2 : 1}`;
+      const page = await newUnlockPage(ctx.browser, ctx.port, `then=cors&hold=${kind === "metadata during the proof" ? 640 : 4000}&${mark}`);
+      const tabId = await tabIdByUrl(ctx.sw, mark);
+      let restore = null;
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        restore = await dropPasses(ctx.sw, tabId);
+        await tapInstall(ctx.sw, tabId);
+        await asContentScript(ctx.sw, tabId, (locked) => {
+          const Orig = window.AudioContext;
+          const made = window.__slowCtx = [];
+          window.AudioContext = class extends Orig {
+            constructor(...a) {
+              super(...a);
+              made.push({ at: performance.now(), runs: null });
+              const mine = made[made.length - 1];
+              this.suspend().catch(() => {});
+              this.addEventListener("statechange", () => { if (this.state === "running" && mine.runs == null) mine.runs = performance.now(); });
+            }
+            resume() { return locked ? new Promise(() => {}) : new Promise((r) => setTimeout(r, 250)).then(() => super.resume()); }
+          };
+          return true;
+        }, [locked]);
+        const t0 = Date.now();
+        await page.evaluate(() => { window.player.start(); });
+        await sleep(Math.max(0, 500 - (Date.now() - t0)));
+        const before = await playerState(page);
+        const res = await raced(ctx.sw.evaluate((t, n) => Promise.all(Array.from({ length: n }, () => engageFrame(t, 0, { cmd: "engage", gain: 0.05, useLimiter: true }))), tabId, two ? 2 : 1), 8000);
+        const made = await asContentScript(ctx.sw, tabId, () => window.__slowCtx);
+        const proof = made && made[0] ? made[0] : null;
+        const answers = res === HUNG ? "nothing" : JSON.stringify(res);
+        if (res === HUNG) return `BUG (${kind}): the engage did not answer within 8 s`;
+        if (before.rs !== 0 || !proof) return `setup failed (${kind}): the file was not without metadata at the engage, or no context was made (${JSON.stringify(before)})`;
+        if (locked) {
+          await sleep(300); // the ping of the play has left the page
+          await swClearSpy(ctx.sw);
+          await page.mouse.click(680, 120); // beside the player, which ends at 568 px
+          await sleep(500);
+          const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+          const at = await tapAt(ctx.sw, tabId, "player");
+          const st = await playerState(page);
+          ctx.note(`${kind}: the engage answers ${answers}, ${made.length} context(s) made and none runs, source node ${at == null ? "none" : "made"}, ${pings} ping(s) at a press beside the player (player at readyState ${st.rs})`);
+          if (res[0] && res[0].ok) return `BUG (${kind}): the engage answered ${answers} where no context runs, so the worker records element mode for a frame that cannot hook and starts no capture`;
+          if (!res[0] || res[0].reason !== "suspended") return `BUG (${kind}): the engage answered ${answers}, not suspended`;
+          if (at != null) return `BUG (${kind}): a source node was made where no context runs`;
+          if (st.rs !== 0) return `setup failed (${kind}): the file had its metadata at the press (${JSON.stringify(st)})`;
+          if (!pings) return `BUG (${kind}): the first press in the page sent no ping, the refusal did not arm the gesture retry`;
+          return true;
+        }
+        if (res.some((x) => x && x.reason === "suspended")) return `BUG (${kind}): the engage answered ${answers} in a document whose context runs 250 ms after it is made, it did not wait for the proof of its context`;
+        if (!res.every((x) => x && x.ok && x.waits)) return `setup failed (${kind}): the engage did not answer ok without a hook (${answers})`;
+        if (two) {
+          ctx.note(`${kind}: sent at readyState ${before.rs}, they answer ${answers}, ${made.length} context(s) made`);
+          if (made.length !== 1) return `BUG (${kind}): ${made.length} contexts were made for two engages on a pick without metadata, and each one stays open`;
+          return true;
+        }
+        await playerPlays(page, "cors", 5000);
+        await sleep(900);
+        const at = await tapAt(ctx.sw, tabId, "player");
+        const log = await playerLog(page);
+        const lm = log.find((e) => e.ev === "loadedmetadata");
+        const m = await measureTop(ctx.sw, tabId);
+        const inFlight = !!lm && proof.at < lm.t && proof.runs != null && lm.t < proof.runs;
+        ctx.note(`${kind}: one engage at readyState ${before.rs} answers ${answers}, ${made.length} context(s) made, the metadata arrives ${inFlight ? "while the context is being proven" : "outside the proof"}, source node ${at == null ? "none" : `made ${at >= proof.runs ? "after" : "before"} the context runs`}, measure ${fmtMeasure(m)}`);
+        if (made.length !== 1) return `BUG (${kind}): ${made.length} contexts were made for one engage`;
+        if (!inFlight) return `setup failed (${kind}): the metadata did not arrive while the context was being proven (${JSON.stringify(proof)}, metadata at ${lm ? lm.t : "none"})`;
+        if (at == null) return `BUG (${kind}): the second look did not wait for the engage in flight, the file has no hook`;
+        if (at - lm.t > 500) return `BUG (${kind}): the file was hooked ${Math.round(at - lm.t)} ms after its metadata, with a context that takes 250 ms`;
+        if (!levelIn(m)) return `BUG (${kind}): the level is not on the file (${fmtMeasure(m)})`;
+        return true;
+      } finally {
+        if (restore) await restore();
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const kind of ["metadata during the proof", "two engages", "no context runs"]) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // What the answer for a pick without metadata carries besides "no hook". Twice.
+  // A stand-in: an ad without CORS plays over a content player that is unmuted, paused and has
+  // not loaded its media (the tone as a file with CORS, preload none). The content stands in for
+  // the ad, and the engage takes no hook on it. Its answer still says that the pick is a
+  // stand-in: a slider move never settles on one and tries the capture that reaches the ad (it
+  // fails here, no grant).
+  // The level on the hook the frame holds: a player holds the level and pauses, and its element
+  // gets a source no hook can take. A second player starts and stays without metadata, so it is
+  // the pick. A slider move to another level gets the answer without a hook, and the hook the
+  // frame holds carries the new level all the same.
+  async s106z_answer_without_a_hook_names_a_stand_in_and_keeps_the_held_level(ctx) {
+    const standIn = async () => {
+      const kind = "stand-in";
+      const page = await newFeedPage(ctx.browser, ctx.port);
+      const tabId = await tabIdOf(ctx.sw, ctx.port);
+      try {
+        const main = await page.evaluate(async () => {
+          const id = window.feed.addPaused();
+          const v = document.getElementById(id);
+          v.preload = "none";
+          v.crossOrigin = "anonymous";
+          v.src = (await (await fetch("/adsrc")).text()).trim().replace("ad-tone.wav", "cors-tone.wav");
+          return id;
+        });
+        await sleep(300);
+        const ad = await page.evaluate((m) => window.feed.adStart(m, { crossOrigin: true }), main);
+        await page.waitForFunction((i) => { const v = document.getElementById(i); return !!v && !v.paused && v.readyState >= 2; }, { timeout: 5000 }, ad);
+        await sleep(300);
+        await tapInstall(ctx.sw, tabId);
+        await captureSpyOn(ctx.sw);
+        await swClearLog(ctx.sw);
+        const before = await page.evaluate((i) => { const v = document.getElementById(i); return { paused: v.paused, rs: v.readyState }; }, main);
+        const pm = await ctx.sw.evaluate((t) => predictMode(t), tabId);
+        const r = await swSetGain(ctx.sw, tabId, 0.05);
+        const calls = await captureCalls(ctx.sw);
+        const engages = (await swSpyLog(ctx.sw)).filter((e) => e.cmd === "engage" && e.res).map((e) => e.res);
+        const at = await tapAt(ctx.sw, tabId, main);
+        ctx.note(`${kind}: content player at ${JSON.stringify(before)}, predict ${pm.mode}, engage ${JSON.stringify(engages)}, setGain ${JSON.stringify(r)}, ${calls} capture attempt(s), source node on the content ${at == null ? "none" : "made"}`);
+        if (before.rs !== 0 || !before.paused) return `setup failed (${kind}): the content player is not idle without metadata (${JSON.stringify(before)})`;
+        if (pm.mode !== "element") return `setup failed (${kind}): the paused content does not stand in for the ad (${JSON.stringify(pm)})`;
+        if (at != null) return `BUG (${kind}): the engage hooked the content player before it had shown its media`;
+        if (r.mode === "element") return `BUG (${kind}): the slider move settled on the content standing in for the loud ad (${JSON.stringify(r)}), the answer for a pick without metadata does not say that it is a stand-in`;
+        if (calls < 1) return `BUG (${kind}): no capture was tried for the ad the user hears`;
+        return true;
+      } finally {
+        await captureSpyOff(ctx.sw);
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const heldLevel = async () => {
+      const kind = "level on the held hook";
+      const page = await newFeedPage(ctx.browser, ctx.port);
+      const tabId = await tabIdOf(ctx.sw, ctx.port);
+      try {
+        const a = await page.evaluate(() => window.feed.addAudible());
+        await sleep(300);
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await tapInstall(ctx.sw, tabId);
+        const r1 = await swSetGain(ctx.sw, tabId, 0.05);
+        await page.evaluate(async (a) => {
+          const v = document.getElementById(a);
+          v.autoplay = false;
+          v.pause();
+          v.src = (await (await fetch("/adsrc")).text()).trim();
+          window.feed.addSrc(`/clip.wav?len=3000&sound=1&ms=30000&t=${Date.now()}${Math.random()}`);
+        }, a);
+        await sleep(2600); // the insertion's churn drains
+        await waitIdle(ctx.sw, tabId, 10000, 1000);
+        const st = await page.evaluate((a) => { const v = document.getElementById(a); return { paused: v.paused }; }, a);
+        await swClearLog(ctx.sw);
+        const r2 = await raced(swSetGain(ctx.sw, tabId, 0.2), 9000);
+        const answer = (await swSpyLog(ctx.sw)).filter((e) => e.cmd === "engage" && e.res).map((e) => e.res).pop();
+        const lvl = await tapLevels(ctx.sw, tabId, a, 200);
+        ctx.note(`${kind}: first slider move ${JSON.stringify(r1)}, the held player then ${JSON.stringify(st)}, slider move to 0.2 ${r2 === HUNG ? "did not answer" : JSON.stringify(r2)} with the engage ${JSON.stringify(answer)}, gain at the held node ${lvl ? lvl.gain : "none"}`);
+        if (r1.mode !== "element" || !r1.confirmed || !st.paused) return `setup failed (${kind}): the first player did not take the level and pause (${JSON.stringify(r1)})`;
+        if (r2 === HUNG) return `BUG (${kind}): the slider move did not answer within 9 s`;
+        if (!answer || !answer.ok || !answer.waits) return `setup failed (${kind}): the slider's engage did not meet the player without metadata (${JSON.stringify(answer)})`;
+        if (!lvl || Math.abs(lvl.gain - 0.2) > 0.03) return `BUG (${kind}): the hook the frame holds has gain ${lvl ? lvl.gain : "none"} after a slider move to 0.2, the answer without a hook left it at the level before`;
+        return true;
+      } finally {
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const run of [standIn, heldLevel]) {
+      const r = await run();
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // The autoplay policy as users have it, in a Chrome of its own. The page is reached through
+  // hop.html on the second host name and nothing is evaluated in it before the click, so its
+  // documents carry no user activation and no context of theirs runs. A player with
+  // preload="none" (no metadata) whose file the server holds for 150 ms, in the top frame and in
+  // a sub-frame, started by a mouse click at fixed coordinates.
+  // Slider first: the level is set as the popup sets it (capture stubbed as with the popup's
+  // grant), then comes the click. The engage answers suspended, never ok without a hook, the
+  // slider answers capture mode and the record says so, the capture is live until the click, and
+  // it is stopped only after an engage has answered ok. The tab ends in element mode on the
+  // player's frame, with the level on the player.
+  // Saved level: the level comes from a restore pass, with no popup and no grant. The pass ends
+  // with no record, so no element record stands for a frame in which no context runs, and the
+  // click brings the pass that hooks the player.
+  // The note of each kind carries how long the start played with neither hook nor capture, read
+  // from the clocks of the page and the worker. Nothing is asserted on it.
+  async s107a_level_before_the_first_gesture_in_a_document_without_activation(ctx) {
+    const browser2 = await launchChrome({ autoplayPolicyOff: false });
+    const failed = [];
+    try {
+      const sw2 = await getWorker(browser2);
+      await installSpy(sw2);
+      const one = async (kind, n) => {
+        const slider = kind.startsWith("slider"), sub = kind.endsWith("sub-frame");
+        const mark = `s107=a${n}`;
+        const q = "idle=file&preload=none&hold=150";
+        const page = await browser2.newPage();
+        let tabId = null;
+        try {
+          const target = sub
+            ? `http://localhost:${ctx.port}/player-host.html?${mark}&src=${encodeURIComponent(`/unlock-player.html?${q}&inframe=1`)}`
+            : `http://localhost:${ctx.port}/unlock-player.html?${q}&${mark}`;
+          await page.goto(`http://127.0.0.1:${ctx.port}/hop.html?to=${encodeURIComponent(target)}`, { waitUntil: "load" });
+          // The hop is waited for from the worker's side, with no evaluate in the target document.
+          for (let i = 0; i < 50 && tabId == null; i++) {
+            await sleep(100);
+            tabId = await sw2.evaluate(async (m) => {
+              const t = (await chrome.tabs.query({})).find((x) => x.url && x.url.startsWith("http://localhost") && x.url.includes(m) && x.status === "complete");
+              return t ? t.id : null;
+            }, mark);
+          }
+          if (tabId == null) return `setup failed (${kind}): the hop never landed`;
+          await sleep(1800);
+          await sw2.evaluate((t) => ensureContentScript(t), tabId);
+          await sleep(400);
+          const fid = sub ? await frameIdOf(sw2, tabId, "inframe=1") : 0;
+          if (fid == null) return `setup failed (${kind}): the frame with the player was not found`;
+          await tapFrameInstall(sw2, tabId, fid);
+          if (slider) await stubCapture(sw2, tabId);
+          await swClearSpy(sw2);
+          let res = null;
+          if (slider) {
+            res = await raced(swSetGain(sw2, tabId, 0.05), 9000);
+          } else {
+            await sw2.evaluate(async (t) => { await sset(TABGAIN(t), 0.05); kickRestore(t, false); }, tabId);
+            await sleep(400);
+            await waitIdle(sw2, tabId, 20000, 1000);
+          }
+          const tAnswer = Date.now();
+          if (slider) await sleep(1200);
+          const mode1 = (await swGetMode(sw2, tabId)) || null;
+          const first = await engageAnswers(sw2, tabId);
+          const live1 = await sw2.evaluate(async (t) => (await getActive()).includes(t), tabId);
+          const tClick = Date.now();
+          await (sub ? page.mouse.click(296, 173) : page.mouse.click(288, 165));
+          await sleep(3000);
+          await waitIdle(sw2, tabId, 20000, 1000);
+          const frame = sub ? page.frames().find((f) => f !== page.mainFrame() && f.url().includes("inframe=1")) : page.mainFrame();
+          const origin = await frame.evaluate(() => performance.timeOrigin);
+          const log = await frame.evaluate(() => window.player.log());
+          const hook = await tapFrameAt(sw2, tabId, fid, "player");
+          const play = log.find((e) => e.ev === "play"), playing = log.find((e) => e.ev === "playing");
+          const cap = slider ? await sw2.evaluate(() => globalThis.__stubCap.ev.slice()) : [];
+          const spy = (await swSpyLog(sw2)).filter((e) => e.cmd === "engage" && e.tabId === tabId);
+          const mode = (await swGetMode(sw2, tabId)) || null;
+          const live = await sw2.evaluate(async (t) => (await getActive()).includes(t), tabId);
+          const m = await measureFrame(sw2, tabId, fid);
+          // The measurement: how long the start played with neither hook nor capture.
+          const playingAt = playing ? origin + playing.t : null;
+          const stops = cap.filter((e) => e.cmd === "stop" && e.t > tAnswer + 50);
+          const capLive = playingAt != null && cap.some((e) => e.cmd === "update" && e.t < playingAt) && !stops.some((e) => e.t < playingAt);
+          const hookLate = hook && playing ? Math.round(hook.at - playing.t) : null;
+          const bare = capLive ? (hook && stops.length ? Math.max(0, Math.round(origin + hook.at - stops[0].t)) : 0) : hookLate == null ? "all of it" : Math.max(0, hookLate);
+          const word = (e) => (e.res ? (e.res.ok ? (e.res.waits ? "waits" : "ok") : e.res.reason) : "none");
+          const after = spy.filter((e) => e.t >= tClick).map(word);
+          ctx.note(`${kind}: ${slider ? `slider answers ${res === HUNG ? "nothing" : JSON.stringify(res)}` : "the pass ends"} with engages ${JSON.stringify(first)}, record ${JSON.stringify(mode1)}, capture ${live1 ? "live" : "off"}. Click: engages ${JSON.stringify(after)}, source node ${hook && playing ? `${hookLate} ms after the playing event` : hook ? "made" : "none"}, capture engine [${cap.map((e) => `${e.t - tClick}:${e.cmd}`).join(" ")}] (ms after the click), with neither hook nor capture ${bare} ms, end record ${JSON.stringify(mode)}, capture ${live ? "live" : "off"}, measure ${fmtMeasure(m)}`);
+          if (res === HUNG) return `BUG (${kind}): the slider move did not answer within 9 s`;
+          if (first.includes("waits")) return `BUG (${kind}): the engage answered ok without a hook in a document where no context runs (engages ${JSON.stringify(first)}), ${slider ? `the slider answered ${JSON.stringify(res)} and no capture carries the start` : "and the pass left an element record for it"} (record ${JSON.stringify(mode1)}, capture ${live1 ? "live" : "off"})`;
+          if (!first.includes("suspended")) return `setup failed (${kind}): no engage met the document without activation (${JSON.stringify(first)})`;
+          if (slider && (res.mode !== "capture" || !mode1 || mode1.mode !== "capture" || !live1)) return `BUG (${kind}): the slider move in a document where no context runs did not end in capture mode (${JSON.stringify(res)}, record ${JSON.stringify(mode1)}, capture ${live1 ? "live" : "off"})`;
+          if (!slider && mode1) return `BUG (${kind}): the pass left the record ${JSON.stringify(mode1)} for a frame in which no context runs`;
+          if (!play || !playing) return `setup failed (${kind}): the click did not start the player`;
+          if (cap.some((e) => e.cmd === "stop" && e.t > tAnswer + 50 && e.t < tClick)) return `BUG (${kind}): the capture was stopped before the click`;
+          const okAt = spy.filter((e) => e.t >= tClick && e.res && e.res.ok).map((e) => e.t)[0];
+          if (stops.length && !(okAt <= stops[0].t)) return `BUG (${kind}): the capture was stopped before an engage had answered ok, so nothing carried the level`;
+          if (!hook || !mode || mode.mode !== "element" || mode.frameId !== fid || live) return `BUG (${kind}): the click did not bring the tab to element mode on the player's frame (source node ${hook ? "made" : "none"}, record ${JSON.stringify(mode)}, capture ${live ? "live" : "off"})`;
+          if (!levelIn(m)) return `BUG (${kind}): the level is not on the player (${fmtMeasure(m)})`;
+          return true;
+        } finally {
+          if (tabId != null) await swSetGain(sw2, tabId, 1).catch(() => {});
+          if (slider) await unstubCapture(sw2).catch(() => {});
+          await page.close().catch(() => {});
+        }
+      };
+      const kinds = ["slider, top frame", "slider, sub-frame", "saved level, top frame", "saved level, sub-frame"];
+      for (const kind of kinds) {
+        const r = await one(kind, kinds.indexOf(kind) + 1);
+        if (r !== true) failed.push(r);
+      }
+    } finally {
+      await browser2.close().catch(() => {});
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // A player that is short at its play and grows afterwards, where nothing takes its play: its
+  // frame is not armed and no pass runs. The play paths note it, its durationchange looks again,
+  // and that look pings once the player is out of the short rule, so a pass brings the hook.
+  // Four times, each with a Media Source player that has its metadata before it is told to play
+  // (the source is attached when the page is built) and appends 250 ms every 250 ms. The level
+  // sits on a player in the other frame, which is paused, so the record names that frame.
+  // Sub-frame: the growing player (first length 0) starts in a sub-frame. One ping, a source
+  // node, and the record moves to the sub-frame.
+  // Top frame: the mirror, the level sits on a paused player in a sub-frame.
+  // Unmute: a sub-frame player whose first length is 0.5 s starts muted, and the page unmutes
+  // it at its first durationchange, after the look its play asked for has run.
+  // First length above 0: a sub-frame player whose first length is 0.5 s, so only its length
+  // takes it out of the rule. Every look that finds it short notes it again: exactly one ping,
+  // not before the length reads 1.5 s, and a source node.
+  async s107b_player_that_grows_after_a_short_start_is_noted_and_pings(ctx) {
+    const kinds = { "sub-frame": "", "top frame": "", "unmute": "&first=500", "first length above 0": "&first=500" };
+    const one = async (kind) => {
+      const top = kind === "top frame";
+      const mark = `s107=b${Object.keys(kinds).indexOf(kind) + 1}`;
+      const grows = `mse=live&step=250&pre=1${kinds[kind]}`;
+      const page = await newUnlockPage(ctx.browser, ctx.port, `${top ? grows : "idle=ok"}&${mark}`);
+      const tabId = await tabIdByUrl(ctx.sw, mark);
+      try {
+        const inner = await addPlayerFrame(page, top ? "idle=ok" : grows);
+        await sleep(2600); // the insertion's churn drains
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await sleep(300);
+        const fid = await frameIdOf(ctx.sw, tabId, "inframe=1");
+        const grower = top ? page.mainFrame() : inner, holder = top ? inner : page.mainFrame();
+        const growerId = top ? 0 : fid, holderId = top ? fid : 0;
+        await tapFrameInstall(ctx.sw, tabId, growerId);
+        await holder.evaluate(() => window.player.load("ok"));
+        await holder.waitForFunction(() => { const s = window.player.state(); return !s.paused && s.rs >= 2; }, { timeout: 5000 }).catch(() => {});
+        const r0 = await raced(swSetGain(ctx.sw, tabId, 0.05), 9000);
+        await sleep(500);
+        const mode0 = (await swGetMode(ctx.sw, tabId)) || null;
+        await holder.evaluate(() => document.getElementById("player").pause());
+        await sleep(1500);
+        await waitIdle(ctx.sw, tabId, 10000, 1000);
+        const before = await grower.evaluate(() => window.player.state());
+        await swClearSpy(ctx.sw);
+        await grower.evaluate((unmute) => {
+          const v = document.getElementById("player");
+          if (unmute) {
+            v.muted = true;
+            let seen = 0;
+            v.addEventListener("durationchange", () => { if (!v.paused && ++seen === 1) v.muted = false; });
+          }
+          window.player.start();
+        }, kind === "unmute");
+        // the length the player shows when the first ping has reached the worker
+        let atPing = null;
+        const t0 = Date.now();
+        while (Date.now() - t0 < 5000) {
+          const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+          if (pings && atPing == null) atPing = (await grower.evaluate(() => window.player.state())).dur;
+          if (atPing != null && (await tapFrameAt(ctx.sw, tabId, growerId, "player"))) break;
+          await sleep(60);
+        }
+        await sleep(500);
+        const m = await measureFrame(ctx.sw, tabId, growerId); // while the media still plays
+        const st = await grower.evaluate(() => window.player.state());
+        await waitIdle(ctx.sw, tabId, 20000, 1000);
+        const log = await grower.evaluate(() => window.player.log());
+        const hook = await tapFrameAt(ctx.sw, tabId, growerId, "player");
+        // A player that grows stalls and plays on, so the first playing event after its play counts.
+        const play = log.filter((e) => e.ev === "play").pop(), playing = play && log.find((e) => e.ev === "playing" && e.t >= play.t);
+        const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+        const engages = await engageAnswers(ctx.sw, tabId);
+        const mode = (await swGetMode(ctx.sw, tabId)) || null;
+        ctx.note(`${kind}: level on the other frame ${JSON.stringify(mode0)}, the player at its play event readyState ${play ? play.rs : "?"} length ${play ? play.dur : "?"}, then ${pings} ping(s), the first with the length at ${atPing == null ? "?" : +atPing.toFixed(2)} s, engages ${JSON.stringify(engages)}, source node ${hook && playing ? `${Math.round(hook.at - playing.t)} ms after the playing event` : hook ? "made" : "none"}, record ${JSON.stringify(mode)}, measure ${fmtMeasure(m)}, player ${JSON.stringify({ muted: st.muted, ct: st.ct, dur: +st.dur.toFixed(2) })}`);
+        if (r0 === HUNG || r0.mode !== "element" || !mode0 || mode0.frameId !== holderId) return `setup failed (${kind}): the level does not sit on the player of the other frame (${JSON.stringify(r0)}, record ${JSON.stringify(mode0)})`;
+        if (!(before.rs >= 1) || !before.paused || !play || !(play.rs >= 1) || !(play.dur < 1.5)) return `setup failed (${kind}): the player was not short with its metadata at its play (${JSON.stringify(before)}, play ${JSON.stringify(play)})`;
+        if (kind === "unmute" && st.muted) return `setup failed (${kind}): the player was not unmuted`;
+        if (!pings) return `BUG (${kind}): the player sent no ping when it had grown out of the short rule, so it plays on at the site's own level (source node ${hook ? "made" : "none"}, record ${JSON.stringify(mode)})`;
+        if (pings !== 1) return `BUG (${kind}): the player sent ${pings} pings, not one`;
+        if (kinds[kind] && !(atPing >= 1.5)) return `BUG (${kind}): the ping came with the length at ${atPing} s, under the 1.5 s of the rule for a first length above 0`;
+        if (!hook) return `BUG (${kind}): no source node was made on the player after its ping`;
+        if (!mode || mode.mode !== "element" || mode.frameId !== growerId) return `BUG (${kind}): the record did not move to the player's frame (${JSON.stringify(mode)})`;
+        if (!levelIn(m)) return `BUG (${kind}): the level is not on the player (${fmtMeasure(m)})`;
+        return true;
+      } finally {
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const kind of Object.keys(kinds)) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // A pick without metadata in a sub-frame beside a live capture (stubbed, its record with the
+  // conflict flag, level 0.05). The player's file comes from the second origin with CORS and is
+  // answered late. Its play pings, and the pass's engage answers ok without a hook. Four times.
+  // Plain (file after 1.5 s): the pass stops the pick's frame and keeps the capture. Once the
+  // media has its metadata a pass hooks it: element mode on the sub-frame, the capture stopped.
+  // The other kinds put a user action between the pass's check for the capture and its stop to
+  // the frame: a wrapper around the worker's chrome.tabs.sendMessage runs the action when the
+  // pass sends that stop, so it comes at a fixed point of the pass.
+  // Release (the level set back to 1): no record, no level, no capture and no source node.
+  // Level (a slider move to 0.2): the capture takes the level and its record keeps the flag of
+  // the pass in flight.
+  // Priority (fullscreen is preferred over capture, file after 40 s): the capture is stopped and
+  // the record says paused, and the pass does not put the capture record back over it.
+  async s107c_subframe_pick_without_metadata_beside_a_live_capture(ctx) {
+    const all = ["plain", "release", "level", "priority"];
+    const one = async (kind) => {
+      const mark = `s107=c${all.indexOf(kind) + 1}`;
+      const page = await newUnlockPage(ctx.browser, ctx.port, mark);
+      const tabId = await tabIdByUrl(ctx.sw, mark);
+      let wrapped = false;
+      try {
+        const inner = await addPlayerFrame(page, `then=cors&hold=${kind === "priority" ? 40000 : 1500}`);
+        await sleep(2600); // the insertion's churn drains
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await sleep(300);
+        await waitIdle(ctx.sw, tabId, 10000, 1000);
+        const fid = await frameIdOf(ctx.sw, tabId, "inframe=1");
+        await tapFrameInstall(ctx.sw, tabId, fid);
+        await stubCapture(ctx.sw, tabId);
+        await recordCapture(ctx.sw, tabId, 0.05, true);
+        await swClearSpy(ctx.sw);
+        wrapped = true;
+        await ctx.sw.evaluate((t, f, kind) => {
+          const send = chrome.tabs.sendMessage;
+          const race = globalThis.__race = { send, fired: false, after: null };
+          if (kind === "plain") return;
+          const act = async () => {
+            if (kind === "priority") { await sset(TABFS(t), true); await clearMode(t); }
+            await setGain(t, kind === "release" ? 1 : kind === "level" ? 0.2 : await sget(TABGAIN(t)), true);
+          };
+          chrome.tabs.sendMessage = (tabId, msg, opts) => {
+            if (!race.fired && tabId === t && msg && msg.cmd === "stop" && opts && opts.frameId === f && restoring.has(t)) {
+              race.fired = true;
+              return serialized(t, act).then(async () => { race.after = (await getMode(t)) || null; return send(tabId, msg, opts); });
+            }
+            return opts === undefined ? send(tabId, msg) : send(tabId, msg, opts);
+          };
+        }, tabId, fid, kind);
+        await inner.evaluate(() => { window.player.start(); });
+        // until the tab has settled: element mode with the capture off, or the time of the kind
+        const hooks = kind === "plain" || kind === "level";
+        const t0 = Date.now();
+        while (Date.now() - t0 < (hooks ? 7000 : 3500)) {
+          const s = await ctx.sw.evaluate(async (t) => ({ m: await getMode(t), a: (await getActive()).includes(t) }), tabId);
+          if (hooks && s.m && s.m.mode === "element" && !s.a && Date.now() - t0 > 1500) break;
+          await sleep(100);
+        }
+        await waitIdle(ctx.sw, tabId, 20000, 1000);
+        const race = await ctx.sw.evaluate(() => ({ fired: globalThis.__race.fired, after: globalThis.__race.after }));
+        const log = await inner.evaluate(() => window.player.log());
+        const hook = await tapFrameAt(ctx.sw, tabId, fid, "player");
+        const lm = log.find((e) => e.ev === "loadedmetadata");
+        const spy = (await swSpyLog(ctx.sw)).filter((e) => e.tabId === tabId);
+        const engages = await engageAnswers(ctx.sw, tabId);
+        const firstEngage = spy.find((e) => e.cmd === "engage");
+        const stops = spy.filter((e) => e.cmd === "stop").map((e) => (e.frameId == null ? "all" : e.frameId));
+        const end = await ctx.sw.evaluate(async (t) => {
+          const level = await sget(TABGAIN(t));
+          return { mode: (await getMode(t)) || null, active: (await getActive()).includes(t), level: level == null ? null : level, ev: globalThis.__stubCap.ev.map((e) => e.cmd + (e.gain != null ? "@" + e.gain : "")) };
+        }, tabId);
+        const m = await measureFrame(ctx.sw, tabId, fid);
+        const state = JSON.stringify({ mode: end.mode, live: end.active, level: end.level });
+        ctx.note(`${kind}: engages ${JSON.stringify(engages)}, the first on frame ${firstEngage ? firstEngage.frameId : "?"} (the player's is ${fid}), stops to frames ${JSON.stringify(stops)}, user action ${race.fired ? `put in, record right after it ${JSON.stringify(race.after)}` : "none"}, capture engine ${JSON.stringify(end.ev)}, source node ${hook ? "made" : "none"}, end ${state}, measure ${fmtMeasure(m)}`);
+        if (engages[0] !== "waits" || !firstEngage || firstEngage.frameId !== fid) return `setup failed (${kind}): the first engage did not meet the sub-frame player without metadata (${JSON.stringify(engages)})`;
+        if (!stops.includes(fid)) return `BUG (${kind}): the pass did not stop the pick's frame beside the live capture (stops to frames ${JSON.stringify(stops)}), so that frame stays armed under the capture`;
+        if (kind !== "plain" && !race.fired) return `setup failed (${kind}): the user action was not put in`;
+        if (kind === "release") {
+          if (end.mode || end.level != null || end.active || hook) return `BUG (${kind}): a release during the pass does not end with nothing on the tab (${state}, source node ${hook ? "made" : "none"})`;
+          return true;
+        }
+        if (kind === "priority") {
+          if (!race.after || race.after.mode !== "paused") return `setup failed (${kind}): the user action did not write the paused record (${JSON.stringify(race.after)})`;
+          if (!end.mode || end.mode.mode !== "paused" || end.active) return `BUG (${kind}): the pass put its record back over the one a user action wrote meanwhile (${state} after ${JSON.stringify(race.after)})`;
+          return true;
+        }
+        if (kind === "level") {
+          if (!race.after || race.after.mode !== "capture") return `BUG (${kind}): the slider move beside the live capture did not keep capture mode (${JSON.stringify(race.after)})`;
+          if (!race.after.conflict) return `BUG (${kind}): the record after the slider move lost the flag of the pass in flight (${JSON.stringify(race.after)})`;
+          if (!end.ev.includes("update@0.2")) return `BUG (${kind}): the capture did not take the level of the slider move (${JSON.stringify(end.ev)})`;
+        }
+        if (!lm) return `setup failed (${kind}): the media did not get its metadata`;
+        if (hook && (end.active || !end.mode || end.mode.mode !== "element")) return `BUG (${kind}): the frame took the media in the page while the capture is live (end ${state}), so both gains apply`;
+        if (!hook || !end.mode || end.mode.mode !== "element" || end.mode.frameId !== fid || end.active || !end.ev.includes("stop")) return `BUG (${kind}): the tab did not move to element mode on the sub-frame once the media had shown itself (source node ${hook ? "made" : "none"}, end ${state}, capture engine ${JSON.stringify(end.ev)})`;
+        if (kind === "plain" && !levelIn(m)) return `BUG (${kind}): the level is not on the media in element mode (${fmtMeasure(m)})`;
+        return true;
+      } finally {
+        if (wrapped) await ctx.sw.evaluate((t) => { const r = globalThis.__race; if (r) { chrome.tabs.sendMessage = r.send; delete globalThis.__race; } return sset(TABFS(t), false); }, tabId).catch(() => {});
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await unstubCapture(ctx.sw).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const kind of all) {
+      const r = await one(kind);
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // Two edges of the short rule.
+  // Held element: a Media Source player with its metadata and a first length of 0.5 s is refused
+  // by an engage, which notes it. The page then sets loop on it, a second engage hooks it, and
+  // it starts and grows. The note is still there at its first durationchange, and the second
+  // look stops at the element the frame holds: no ping, and the level stays on the hook. The
+  // worker's passes are held back and the engages are sent by hand.
+  // Clip no hook can take: an AUDIO element with a tone of 1.4 s from the second origin without
+  // CORS, loaded before it plays, on a tab with a level and a capture grant (stubbed). The short
+  // rule holds back only what a hook could take, so its play pings and the tab reaches capture
+  // mode.
+  async s107d_short_rule_leaves_a_held_element_and_an_unhookable_clip_alone(ctx) {
+    const held = async () => {
+      const kind = "held element";
+      const page = await newUnlockPage(ctx.browser, ctx.port, "mse=live&step=250&pre=1&first=500&record=3000&s107=d1");
+      const tabId = await tabIdByUrl(ctx.sw, "s107=d1");
+      let restore = null;
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        restore = await dropPasses(ctx.sw, tabId);
+        await tapInstall(ctx.sw, tabId);
+        const engage = () => raced(ctx.sw.evaluate((t) => engageFrame(t, 0, { cmd: "engage", gain: 0.05, useLimiter: true }), tabId), 8000);
+        const before = await playerState(page);
+        const r1 = await engage();
+        await page.evaluate(() => { document.getElementById("player").loop = true; });
+        const r2 = await engage();
+        await sleep(400);
+        await swClearSpy(ctx.sw);
+        await page.evaluate(() => { window.player.start(); });
+        await page.waitForFunction(() => window.player.state().dur >= 1.5, { timeout: 6000 }).catch(() => {});
+        await sleep(600);
+        const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+        const log = await playerLog(page);
+        const grown = log.filter((e) => e.ev === "durationchange" && e.ct > 0).length;
+        const lvl = await tapLevels(ctx.sw, tabId, "player", 200);
+        const st = await playerState(page);
+        ctx.note(`${kind}: at readyState ${before.rs} with length ${before.dur} the first engage answers ${r1 === HUNG ? "nothing" : JSON.stringify(r1)}, with loop set the second ${r2 === HUNG ? "nothing" : JSON.stringify(r2)}, then ${grown} durationchange event(s) while it plays to a length of ${+st.dur.toFixed(2)} s, ${pings} ping(s), gain at the node ${lvl ? lvl.gain : "none"}`);
+        if (r1 === HUNG || r2 === HUNG) return `BUG (${kind}): an engage did not answer within 8 s`;
+        if (!r1 || r1.reason !== "unshown" || !r2 || !r2.ok || !r2.engaged) return `setup failed (${kind}): the engages did not refuse the short player and then hook it with loop set (${JSON.stringify(r1)}, ${JSON.stringify(r2)})`;
+        if (!grown || !(st.dur >= 1.5)) return `setup failed (${kind}): the player did not grow while it played (${JSON.stringify(st)})`;
+        if (pings) return `BUG (${kind}): the second look of an element the frame holds sent ${pings} ping(s), a pass for a player that has its hook`;
+        if (!lvl || Math.abs(lvl.gain - 0.05) > 0.01) return `BUG (${kind}): the level left the hook the frame holds (gain ${lvl ? lvl.gain : "none"})`;
+        return true;
+      } finally {
+        if (restore) await restore();
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await page.close();
+      }
+    };
+    const unhookable = async () => {
+      const kind = "clip no hook can take";
+      const page = await newUnlockPage(ctx.browser, ctx.port, "s107=d2");
+      const tabId = await tabIdByUrl(ctx.sw, "s107=d2");
+      try {
+        await ctx.sw.evaluate((t) => ensureContentScript(t), tabId);
+        await stubCapture(ctx.sw, tabId);
+        const loaded = await page.evaluate(async () => {
+          const a = document.createElement("audio");
+          a.id = "xo";
+          a.preload = "auto";
+          a.src = `${(await (await fetch("/adsrc")).text()).trim()}?len=1400&t=${Date.now()}`;
+          document.body.appendChild(a);
+          await new Promise((r) => { a.addEventListener("canplaythrough", r, { once: true }); setTimeout(r, 4000); });
+          return { rs: a.readyState, dur: a.duration };
+        });
+        await sleep(2600); // the insertion's churn drains
+        await waitIdle(ctx.sw, tabId, 15000, 1000);
+        await ctx.sw.evaluate((t) => sset(TABGAIN(t), 0.05), tabId);
+        await swClearSpy(ctx.sw);
+        await page.evaluate(() => { document.getElementById("xo").play().catch(() => {}); });
+        let mode = null;
+        const t0 = Date.now();
+        while (Date.now() - t0 < 6000) {
+          mode = (await swGetMode(ctx.sw, tabId)) || null;
+          if (mode && mode.mode === "capture") break;
+          await sleep(100);
+        }
+        const pings = await ctx.sw.evaluate(() => globalThis.__spy.pings);
+        const engages = await engageAnswers(ctx.sw, tabId);
+        const live = await ctx.sw.evaluate(async (t) => (await getActive()).includes(t), tabId);
+        ctx.note(`${kind}: loaded at ${JSON.stringify(loaded)}, its play brings ${pings} ping(s), engages ${JSON.stringify(engages)}, record ${JSON.stringify(mode)}, capture ${live ? "live" : "off"}`);
+        if (!(loaded.rs >= 1) || !(loaded.dur < 1.5)) return `setup failed (${kind}): the clip was not loaded as a short one before its play (${JSON.stringify(loaded)})`;
+        if (!pings) return `BUG (${kind}): the play of a short clip no hook can take sent no ping, so nothing brings the capture that reaches it`;
+        if (!mode || mode.mode !== "capture" || !live) return `BUG (${kind}): the tab did not reach capture mode (${JSON.stringify(mode)}, capture ${live ? "live" : "off"})`;
+        return true;
+      } finally {
+        await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+        await unstubCapture(ctx.sw).catch(() => {});
+        await page.close();
+      }
+    };
+    const failed = [];
+    for (const run of [held, unhookable]) {
+      const r = await run();
+      if (r !== true) failed.push(r);
+    }
+    return failed.length ? failed.join(" | ") : true;
+  },
+
+  // An engage keeps the intent of a press it finds noted. The frame is armed with a context that
+  // runs and holds nothing, and the worker's passes are held back. The player has preload="none"
+  // and a hookable file the server answers after 900 ms. A trusted click on it is taken by a
+  // handler of the page that only loads the file, so the player stays paused: the press is
+  // noted, and nothing but its intent takes the player at its metadata. One engage is sent by
+  // hand between the press and the metadata, as a pass or a slider move sends it. It answers ok
+  // without a hook, and the note keeps the press: the player has its source node at its
+  // loadedmetadata, still paused.
+  async s107e_engage_keeps_the_press_intent_of_a_note(ctx) {
+    const page = await newUnlockPage(ctx.browser, ctx.port, "idle=cors&preload=none&hold=900&s107=e");
+    const tabId = await tabIdByUrl(ctx.sw, "s107=e");
+    let restore = null;
+    try {
+      const a = await armAlone(ctx, tabId, 0.05, () => tapInstall(ctx.sw, tabId));
+      restore = a.restore;
+      await page.evaluate(() => {
+        const v = document.getElementById("player");
+        v.addEventListener("click", (e) => { e.stopImmediatePropagation(); v.preload = "metadata"; v.load(); }, true);
+      });
+      const before = await playerState(page);
+      await playerClick(page);
+      await sleep(250);
+      const met = await playerState(page);
+      const answer = await raced(ctx.sw.evaluate((t) => engageFrame(t, 0, { cmd: "engage", gain: 0.05, useLimiter: true }), tabId), 8000);
+      await page.waitForFunction(() => window.player.state().rs >= 1, { timeout: 5000 }).catch(() => {});
+      await sleep(400);
+      const st = await playerState(page);
+      const at = await tapAt(ctx.sw, tabId, "player");
+      const log = await playerLog(page);
+      ctx.note(`arm ${JSON.stringify(a.armed)}, the player before the click ${JSON.stringify({ paused: before.paused, rs: before.rs })}, the engage by hand at readyState ${met.rs} answers ${answer === HUNG ? "nothing" : JSON.stringify(answer)}, then the player at ${JSON.stringify({ paused: st.paused, rs: st.rs })}, source node ${at == null ? "none" : shownAtHook(log, at)}`);
+      if (!a.armed || !a.armed.running) return `setup failed: the frame is not armed with a running context (${JSON.stringify(a.armed)})`;
+      if (before.rs !== 0 || !before.paused) return `setup failed: the player is not idle without metadata (${JSON.stringify(before)})`;
+      if (answer === HUNG) return "BUG: the engage did not answer within 8 s";
+      if (met.rs !== 0 || !answer || !answer.ok || !answer.waits) return `setup failed: the engage did not meet the player without metadata (${JSON.stringify(met)}, ${JSON.stringify(answer)})`;
+      if (!(st.rs >= 1) || !st.paused) return `setup failed: the player did not get its metadata while paused (${JSON.stringify(st)})`;
+      if (at == null) return "BUG: the player has no source node at its metadata, the engage dropped the intent of the press it found noted";
+      return true;
+    } finally {
+      if (restore) await restore();
+      await swSetGain(ctx.sw, tabId, 1).catch(() => {});
+      await page.close();
+    }
   },
 
   // A press on a clip that was hooked earlier, is paused, and has its graph asleep. Clip A gets

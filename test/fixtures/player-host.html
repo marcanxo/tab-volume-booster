@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>player host fixture</title>
+<style>
+  body { background: #0b1219; margin: 0; padding: 8px; }
+  iframe { width: 620px; height: 420px; border: 0; display: block; }
+</style>
+</head>
+<body>
+<!-- A host page whose one iframe gets its address from ?src=. The frame is set by the page's own
+     script and nothing in the page needs a script from outside, so a scenario can reach a player
+     in a sub-frame of a document that carries no user activation. -->
+<iframe id="inner" allow="autoplay"></iframe>
+<script>document.getElementById("inner").src = new URLSearchParams(location.search).get("src");</script>
+</body>
+</html>

@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>unlock player fixture</title>
+<style>
+  body { background: #0b1219; margin: 0; padding: 8px; }
+  video { width: 560px; height: 315px; display: block; background: #000; }
+  audio { width: 560px; height: 54px; display: block; }
+</style>
+</head>
+<body>
+<!-- A player that keeps ONE media element and puts one source after the other into it. On its
+     start it can first play a short clip in that element, the way players unlock sound inside
+     the click that starts them, and then load its media into the same element.
+     ?tag=audio makes the element an AUDIO element (VIDEO otherwise), ?shadow=1 puts it into an
+     open shadow root.
+     ?idle=xo gives the element a source from the second origin (no CORS) before the start,
+     ?idle=ok the hookable tone as a blob, ?idle=cors the tone as a file from the second origin
+     that the element asks for with crossorigin (hookable), ?idle=file a same-origin clip of 3 s
+     with the tone, with ?preload=none where the element is to stay without metadata until it
+     starts. ?hold=ms makes the server answer for either file that late. Without ?idle the element starts
+     fresh, with no source.
+     ?clip=ms plays a clip of that length first: a WAV built here, silent unless ?sound=1, held
+     as a blob (?kind=data: a data URL, ?kind=file: a same-origin file the server answers only
+     after ?hold=ms). ?loop=1 lets that clip loop.
+     ?then=xo loads the tone from the second origin (no CORS) after the clip, ?then=ok the
+     hookable tone as a blob, ?then=cors as a file with CORS, ?then=file the same-origin clip of
+     3 s from the slow server, ?then=none nothing. ?swap=playing (the default) loads it when the clip plays,
+     ?swap=ended when it has ended, ?swap=ms that long after the start.
+     ?mse=vod makes the element a Media Source player instead: it sets its length first and
+     appends all its media. ?mse=zero sets the length to 0, appends the header, and ?gap=ms later
+     all its media: the length reads 0 at loadedmetadata and becomes real after that. ?mse=live
+     sets the length to 0 and appends its media in pieces, one every ?step=ms and the first once
+     the element has its metadata, so the length grows from 0 while the clip plays. ?first=ms
+     makes that player set this length first in place of 0. ?pre=1 attaches the Media Source and
+     appends its header when the page is built, so the element has its metadata before it is told
+     to play, and its media then comes in pieces as with ?mse=live. ?record=ms is how much media
+     the page records for the Media Source player (4000 without it).
+     ?busy=ms makes the page's own play handler take that long, like a player that builds its
+     controls there. ?hog=on,off keeps the main thread busy for one second from the start on:
+     tasks of "on" ms with "off" ms between them, like a page that is busy while its media loads.
+     A click on a VIDEO element starts the player. window.player.start() does the same from a
+     script, and ?start=script starts it once the page is ready. window.player.again() starts it
+     once more in the element it has, as a player does for its next video.
+     window.player.rebuild() swaps the element for a new one that has not started. -->
+<div id="stage"></div>
+<script>
+  (async function () {
+    const q = new URLSearchParams(location.search);
+    const num = (k, d) => (q.get(k) == null || q.get(k) === "" ? d : +q.get(k));
+    const adUrl = (await (await fetch("/adsrc")).text()).trim();
+    const toneUrl = URL.createObjectURL(await (await fetch("/tone.wav")).blob());
+    const corsUrl = adUrl.replace("ad-tone.wav", "cors-tone.wav");
+    // Puts one of the player's sources into the element: "xo", "ok", "cors" or "file".
+    const put = (el, what) => {
+      if (what === "cors") el.crossOrigin = "anonymous";
+      else el.removeAttribute("crossorigin");
+      const stamp = "t=" + Date.now() + Math.random();
+      el.src = what === "xo" ? adUrl : what === "cors" ? `${corsUrl}?ms=${num("hold", 0)}&${stamp}` : what === "file" ? `/clip.wav?len=3000&sound=1&ms=${num("hold", 0)}&${stamp}` : toneUrl;
+    };
+
+    // A WAV of `ms`: 44.1 kHz, mono, 16 bit, a 440 Hz tone or silence.
+    function wav(ms, sound) {
+      const rate = 44100, n = Math.round((rate * ms) / 1000);
+      const buf = new ArrayBuffer(44 + n * 2);
+      const d = new DataView(buf);
+      const text = (o, s) => { for (let i = 0; i < s.length; i++) d.setUint8(o + i, s.charCodeAt(i)); };
+      text(0, "RIFF"); d.setUint32(4, 36 + n * 2, true); text(8, "WAVE");
+      text(12, "fmt "); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, 1, true);
+      d.setUint32(24, rate, true); d.setUint32(28, rate * 2, true); d.setUint16(32, 2, true); d.setUint16(34, 16, true);
+      text(36, "data"); d.setUint32(40, n * 2, true);
+      if (sound) for (let i = 0; i < n; i++) d.setInt16(44 + i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / rate) * 0.5 * 32767), true);
+      return buf;
+    }
+    const clipMs = num("clip", 0);
+    const kind = q.get("kind") || "blob";
+    function clipUrl() {
+      if (kind === "file") return `/clip.wav?len=${clipMs}&sound=${q.get("sound") === "1" ? 1 : 0}&ms=${num("hold", 0)}&t=${Date.now()}${Math.random()}`;
+      const buf = wav(clipMs, q.get("sound") === "1");
+      if (kind !== "data") return URL.createObjectURL(new Blob([buf], { type: "audio/wav" }));
+      let s = "";
+      for (const b of new Uint8Array(buf)) s += String.fromCharCode(b);
+      return "data:audio/wav;base64," + btoa(s);
+    }
+
+    // The media of the Media Source player: a few seconds of WebM (tone and canvas) recorded here.
+    let mseData = null;
+    const mime = 'video/webm;codecs="vp8,opus"';
+    if (q.get("mse")) {
+      const ac = new AudioContext();
+      const osc = ac.createOscillator();
+      const dest = ac.createMediaStreamDestination();
+      osc.connect(dest);
+      osc.start();
+      const canvas = document.createElement("canvas");
+      canvas.width = 320; canvas.height = 180;
+      const g2d = canvas.getContext("2d");
+      const paint = setInterval(() => { g2d.fillStyle = "#" + Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0"); g2d.fillRect(0, 0, 320, 180); }, 40);
+      const rec = new MediaRecorder(new MediaStream([...canvas.captureStream(25).getVideoTracks(), ...dest.stream.getAudioTracks()]), { mimeType: mime });
+      const chunks = [];
+      rec.ondataavailable = (e) => chunks.push(e.data);
+      // In pieces: a recording handed over in one piece starts with an index that names the
+      // first Cluster, and the search below would stop there.
+      rec.start(250);
+      await new Promise((r) => setTimeout(r, num("record", 4000)));
+      rec.stop();
+      await new Promise((r) => { rec.onstop = r; });
+      clearInterval(paint); osc.stop(); await ac.close();
+      const all = new Uint8Array(await new Blob(chunks).arrayBuffer());
+      // The header ends where the first Cluster starts.
+      let cut = 0;
+      for (let i = 0; i + 3 < all.length && !cut; i++) if (all[i] === 0x1f && all[i + 1] === 0x43 && all[i + 2] === 0xb6 && all[i + 3] === 0x75) cut = i;
+      mseData = { head: all.slice(0, cut), media: all.slice(cut), secs: num("record", 4000) / 1000 };
+    }
+
+    const log = [];
+    let v = null;
+    const srcKind = () => {
+      const s = v.currentSrc || v.src || "";
+      return !s ? "none" : s.startsWith("blob:") ? "blob" : s.startsWith("data:") ? "data" : s.startsWith(adUrl) ? "xo" : s.startsWith(corsUrl) ? "cors" : "file";
+    };
+    function build() {
+      if (v) { v.pause(); (v.getRootNode().host || v).remove(); }
+      v = document.createElement(q.get("tag") === "audio" ? "audio" : "video");
+      v.id = "player";
+      v.playsInline = true;
+      for (const t of ["emptied", "play", "loadedmetadata", "durationchange", "playing", "ended", "pause"])
+        v.addEventListener(t, (e) => log.push({ t: +e.timeStamp.toFixed(1), ev: t, src: srcKind(), rs: v.readyState, dur: v.duration, ct: +v.currentTime.toFixed(3) }));
+      v.addEventListener("click", () => start());
+      if (num("busy", 0)) v.addEventListener("play", () => { const t = performance.now(); while (performance.now() - t < num("busy", 0)); });
+      if (q.get("preload")) v.preload = q.get("preload");
+      if (q.get("idle") === "xo") put(v, "xo");
+      if (["ok", "cors", "file"].includes(q.get("idle"))) { v.loop = true; put(v, q.get("idle")); }
+      const stage = document.getElementById("stage");
+      if (q.get("shadow") === "1") {
+        const host = document.createElement("div");
+        const root = host.attachShadow({ mode: "open" });
+        const style = document.createElement("style");
+        style.textContent = "video { width: 560px; height: 315px; display: block; background: #000; } audio { width: 560px; height: 54px; display: block; }";
+        root.append(style, v);
+        stage.appendChild(host);
+      } else {
+        stage.appendChild(v);
+      }
+      started = false;
+    }
+    let started = false;
+    const once = (t) => new Promise((r) => v.addEventListener(t, r, { once: true }));
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    // ?pre=1: the Media Source is attached and its header appended when the page is built.
+    let pre = null;
+    async function attachMse() {
+      const ms = new MediaSource();
+      v.src = URL.createObjectURL(ms);
+      await new Promise((r) => ms.addEventListener("sourceopen", r, { once: true }));
+      const sb = ms.addSourceBuffer(mime);
+      sb.mode = "sequence";
+      const append = (b) => new Promise((r) => { sb.addEventListener("updateend", r, { once: true }); sb.appendBuffer(b); });
+      ms.duration = num("first", 0) / 1000;
+      await append(mseData.head);
+      if (v.readyState < 1) await once("loadedmetadata");
+      return { append };
+    }
+    async function appendInPieces(append) {
+      const step = num("step", 250);
+      const parts = Math.max(1, Math.round((mseData.secs * 1000) / step));
+      const size = Math.ceil(mseData.media.length / parts);
+      for (let i = 0; i < parts; i++) {
+        await append(mseData.media.slice(i * size, (i + 1) * size));
+        await sleep(step);
+      }
+    }
+    async function startMse() {
+      const mode = q.get("mse");
+      if (pre) {
+        const { append } = await pre;
+        v.play().catch(() => {});
+        return appendInPieces(append);
+      }
+      const ms = new MediaSource();
+      v.src = URL.createObjectURL(ms);
+      v.play().catch(() => {});
+      await new Promise((r) => ms.addEventListener("sourceopen", r, { once: true }));
+      const sb = ms.addSourceBuffer(mime);
+      sb.mode = "sequence";
+      const append = (b) => new Promise((r) => { sb.addEventListener("updateend", r, { once: true }); sb.appendBuffer(b); });
+      ms.duration = mode === "vod" ? mseData.secs : num("first", 0) / 1000;
+      await append(mseData.head);
+      if (mode === "vod") { await append(mseData.media); return; }
+      if (mode === "zero") { await sleep(num("gap", 300)); await append(mseData.media); return; }
+      if (v.readyState < 1) await once("loadedmetadata");
+      await appendInPieces(append);
+    }
+    function hog() {
+      const [on, off] = (q.get("hog") || "").split(",").map(Number);
+      if (!on) return;
+      const until = performance.now() + 1000;
+      (function spin() {
+        const t = performance.now();
+        while (performance.now() - t < on);
+        if (performance.now() < until) setTimeout(spin, off || 0);
+      })();
+    }
+    async function start() {
+      if (started) return;
+      started = true;
+      const el = v;
+      setTimeout(hog, 0);
+      if (mseData) return startMse();
+      const then = q.get("then") || (clipMs ? "xo" : "none");
+      if (clipMs) {
+        const swap = q.get("swap") || "playing";
+        el.loop = q.get("loop") === "1";
+        el.src = clipUrl();
+        el.play().catch(() => {});
+        if (then === "none") return;
+        if (swap === "playing" || swap === "ended") await once(swap);
+        else await sleep(+swap || 0);
+        if (el !== v) return;
+      }
+      window.player.load(then);
+    }
+
+    window.player = {
+      start,
+      again() { started = false; return start(); },
+      rebuild() { build(); return true; },
+      // puts the tone into the element and plays it: "xo" from the second origin without CORS,
+      // "ok" hookable as a blob, "cors" hookable as a file, "file" the same-origin clip
+      load(what) {
+        if (what !== "none") { v.loop = true; put(v, what); }
+        v.play().catch(() => {});
+      },
+      state() {
+        return { paused: v.paused, ended: v.ended, muted: v.muted, rs: v.readyState, dur: v.duration, ct: +v.currentTime.toFixed(3), src: srcKind(), connected: v.isConnected, bytes: v.webkitAudioDecodedByteCount || 0 };
+      },
+      log() { return log.slice(); },
+      // centre of the element in viewport coordinates, for a trusted click
+      point() {
+        const r = v.getBoundingClientRect();
+        return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+      },
+      // Ownership probe from the page's side, as in x-feed.html: true when something has taken
+      // the element's audio already. When it returns false the page has taken it itself.
+      isHooked() {
+        const c = new (window.AudioContext || window.webkitAudioContext)();
+        try {
+          c.createMediaElementSource(v).connect(c.destination);
+          return false;
+        } catch (_) {
+          c.close();
+          return true;
+        }
+      },
+    };
+    build();
+    if (mseData && q.get("pre") === "1") { pre = attachMse(); await pre; }
+    window.playerReady = true;
+    if (q.get("start") === "script") start();
+  })();
+</script>
+</body>
+</html>

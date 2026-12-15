@@ -663,6 +663,7 @@
     r.addEventListener("playing", onPlayingEvent, true);
     r.addEventListener("timeupdate", onTimeUpdate, true);
     r.addEventListener("pause", onPauseEvent, true);
+    r.addEventListener("loadedmetadata", onShown, true);
     return true;
   }
 
@@ -1061,6 +1062,7 @@
     // A feed unmuting its next clip on its own: no gesture happened, so preHook never saw this
     // element. Take it here instead of waking the worker and waiting out the roundtrip.
     if (audible && autoHook(el)) return;
+    if (heldBackAsShort(el)) { if (!awaited.has(el)) noteUnshown(el, false, "short"); return; }
     pingNavigated(audible);
   };
   document.addEventListener("volumechange", onVolumeChange, true);
@@ -1114,6 +1116,7 @@
     }
     const audible = !el.muted && el.volume > 0;
     if (audible && autoHook(el)) return;
+    if (heldBackAsShort(el)) { if (!awaited.has(el)) noteUnshown(el, false, "short"); return; }
     pingNavigated(audible);
   }
   const onPlayEvent = (e) => onPlay(e, false);
@@ -1133,6 +1136,21 @@
     if (e.target === S.el) retryRefused(null);
   };
   document.addEventListener("pause", onPauseEvent, true);
+  // An element held back because it had not shown its media (see unshown) is looked at again when
+  // it does: one without metadata at its loadedmetadata, a short one at a durationchange, which is
+  // how a length that was short becomes a real one. Both listeners sit on the element that is
+  // held back (noteUnshown), so they hear it in any root and out of the DOM. A loadedmetadata is
+  // also where a source reports its first length, which the short rule reads for any element. So
+  // the document and every root that holds media listen for that event too, like the play
+  // listeners, and for an element nobody holds back the handler is that write and one lookup.
+  const onShown = (e) => {
+    const el = e.target;
+    if (e.type === "loadedmetadata") firstLength.set(el, { src: el.currentSrc, d: el.duration });
+    const note = awaited.get(el);
+    if (!note || note.short !== (e.type === "durationchange") || checkOrphaned() || !firstSight(e)) return;
+    lookAgain(el);
+  };
+  document.addEventListener("loadedmetadata", onShown, true);
   // SPA route changes that fire DOM-visible events. (history.pushState is invisible
   // from this isolated world - the worker catches those via tabs.onUpdated url changes.)
   window.addEventListener("popstate", pingNavigated);
@@ -1204,12 +1222,135 @@
     return mediaAtPoint(document, e.clientX, e.clientY, 0, new Set());
   }
 
+  // Media that has not shown itself. The hook is one-shot and stays on the ELEMENT, and a player
+  // can put other media into the element it started with. Measured on a news site's player
+  // (2026-11-21, Chrome 157, 10 of 10 video loads): on the click it plays an audio-only clip of
+  // 0.046 s from a blob in its video element to unlock sound, and 65 ms after that clip's play
+  // event it loads its ad and then its content into the same element, both from other origins
+  // without CORS. A hook taken on the clip (source blob, not paused, readyState 0) leaves all of
+  // that media without sound until the page reloads, whatever the mode.
+  // So a fresh hook goes only to media that has shown what it is, by one rule for the in-page
+  // paths and for the worker's engage:
+  //   "wait"   no metadata yet (readyState 0): nothing says how long the media is, whether the
+  //            element has started or sits idle with preload="none". Such an element gets no
+  //            hook from anyone. It is noted, and its loadedmetadata takes it (lookAgain).
+  //   "short"  a length under SHORT_CLIP_S that does not loop. The measured clip runs 46 ms and
+  //            published silent unlock files up to about a second, and nobody sets a level for a
+  //            sound that short. Such a sound plays at the site's own level.
+  // Everything else passes, a length that is not finite included (a live stream). An element
+  // this frame hooked before passes as well: its hook is spent, and holding it back protects
+  // nothing.
+  // An unlock clip that has loop set passes the rule and gets the hook, so the media that follows
+  // it from another origin loses its sound. A clip of 46 ms has looped long before anything
+  // could look at it again, so a second look protects nothing there.
+  // An element held back for its metadata is taken at its loadedmetadata, and that hook is in
+  // place before the first sound. Measured with a plain file, a Media Source player and a click
+  // on a player with preload="none" (2026-11-22, Chrome 152, 156 and 157, 20 starts each): the
+  // hook lands within 1.5 ms of the event, the element starts to play 5 ms or more after it, and
+  // the first sound through the hook is the start of the media in every start. Where the page
+  // keeps its main thread busy while the media loads (tasks of 20 ms), up to 3 in 20 such starts
+  // lose their first 22 ms to the hook, and one start lost 44 ms. A hook at the play event has no
+  // such gap, and it is the hook a player that plays an unlock clip must not get.
+  // A player whose length grows from zero is no short clip: some players set the length of a
+  // Media Source to 0 and raise it as they append. A length of zero is no clip, its length is
+  // still to come. So where the first length a source reports is 0 (firstLength, read at its
+  // loadedmetadata), the element passes once it has played PLAYED_PAST_S. A source whose first
+  // length is above 0 keeps to SHORT_CLIP_S however far it plays: a file can report less than it
+  // holds (measured 2026-11-23, Chrome 157: a silent MP3 of 0.99 s whose tag names 2 frames
+  // reports 0.052 s at loadedmetadata and 0.967 s before its first sample). Measured on a Media
+  // Source player that sets its length to 0 and appends 250 ms every 250 ms (Chrome 157): the
+  // length rule alone leaves the first 1.3 s at the site's own level, until the length passes
+  // SHORT_CLIP_S. With this rule the hook lands about 0.3 s after the first sound on an armed
+  // frame, which looks again at every durationchange. A frame that is not armed gets the hook
+  // from an engage of the worker, 0.4 to 0.9 s after the first sound where a pass is under way
+  // or the element is noted (measured 2026-11-23, Chrome 157, in a sub-frame during a restore
+  // pass and in a top frame on a slider move). With neither, the play of such a player notes it
+  // (heardPlay), and the look at a durationchange pings once the player is out of the rule.
+  // The cost of the first length: a source whose first length is above 0 and grows plays 1.05 to
+  // 1.7 s at the site's own level, until its length passes SHORT_CLIP_S. Measured 2026-12-12,
+  // Chrome 157, on a Media Source player that sets 0.5 s first and appends 250 ms every 250 ms,
+  // source node after the playing event: 1051 and 1551 ms on an armed frame, 1689 and 1702 ms in
+  // a sub-frame during a restore pass. Where the script arrives after the metadata of a player
+  // that grows from 0, the length of the first look (0.5 to 0.75 s) stands in for the first
+  // length: 1621 and 1863 ms.
+  const SHORT_CLIP_S = 1.5;
+  const PLAYED_PAST_S = 0.1;
+  const firstLength = new WeakMap(); // element -> { src, d }: a source and the first length it reported
+  function unshown(el) {
+    if (ours.has(el)) return "";
+    if (el.readyState === 0) return "wait";
+    const d = el.duration;
+    if (!(d < SHORT_CLIP_S) || el.loop) return "";
+    // No first length for the source the element has: its metadata came before this script, or
+    // the element got it where no listener of this frame hears (out of the DOM). The length of
+    // this look stands in. Measured on an element that shows a source of length 0, leaves the DOM,
+    // gets a clip of 1.2 s there and comes back (2026-12-12, Chrome 157): with the first length
+    // kept by element alone, an engage 0.3 s into that clip hooks it.
+    const first = firstLength.get(el);
+    if (!first || first.src !== el.currentSrc) firstLength.set(el, { src: el.currentSrc, d });
+    return firstLength.get(el).d === 0 && el.currentTime > PLAYED_PAST_S ? "" : "short";
+  }
+  // A hookable clip that the short rule holds back. No hook reaches it, so its play, its unmute
+  // and its second look send no ping. Measured with a ping per sound on a page of four AUDIO
+  // elements that play a tone of 400 ms, on a tab with a level (2026-11-23, Chrome 157). One
+  // sound every 10 s: a restore pass of 8 probes and 8 refused engages runs for 5.4 s after each
+  // sound. One sound a second: 13 pings, 5 passes and 40 probes, and a pass is running in 233 of
+  // 260 samples.
+  // A short length can grow: a Media Source player that appends is no clip. So the play paths
+  // note a clip they hold back where nothing has noted it, its durationchange brings the second
+  // look, and that look pings once the length or the time played takes the element out of the
+  // rule. A clip of fixed length gets no durationchange while it plays. The media that follows
+  // an unlock clip in the same element pings by its own play, or by that second look where it
+  // is short at its play.
+  const heldBackAsShort = (el) => assess(el).safe && unshown(el) === "short";
+  // The elements held back that way, for their second look (onShown): { press, short }. press is
+  // true where a pointer press asked, so the press keeps its intent, and false for a play or an
+  // engage. short tells the two reasons apart. Held weakly, and an entry lives until that look or
+  // until the element fails the other checks. The two listeners of the second look go on the
+  // element itself: a page can move it into a root this frame does not listen in before its media
+  // shows (measured 2026-11-23, Chrome 157, with a closed shadow root).
+  const awaited = new WeakMap();
+  const noteUnshown = (el, press, why) => {
+    awaited.set(el, { press, short: why === "short" });
+    el.addEventListener("loadedmetadata", onShown, true);
+    el.addEventListener("durationchange", onShown, true);
+  };
+  // Held back a moment ago for lack of metadata. Its loadedmetadata looks again, and until then
+  // it gives no sound, so the play paths send no ping for it.
+  const waitsToShow = (el) => el.readyState === 0 && awaited.has(el);
+  // The second look, with the rules of the path that asked: a press takes the element the way
+  // preHook does, a play the way autoHook does, with its budget and its no-steal rule. Where
+  // that play still cannot be taken, the worker gets the ping the play path sends, which is how
+  // a frame that is not armed brings a pass for media an engage left alone. A command in flight
+  // owns the hooks (autoHook refuses meanwhile), so the look waits for it, in a microtask as in
+  // takeSounding. That covers the context an engage proves for a pick without metadata: the
+  // engage is in flight until the proof is done.
+  function lookAgain(el) {
+    if (dead || !awaited.has(el)) return;
+    if (cmdBusy) { cmdChain.then(() => lookAgain(el)); return; }
+    const press = awaited.get(el).press;
+    awaited.delete(el);
+    if (el === S.el && armedGain != null) return;
+    if (press && armedGain != null && hotCtx && hotCtx.state === "running" && hookableNow(el, true) && adopt(el)) return;
+    if (!soundingNow(el) || autoHook(el)) return;
+    // Still short: noted again, so a later durationchange looks once more where no frame path
+    // has noted it (a frame that is not armed).
+    if (heldBackAsShort(el)) { if (!awaited.has(el)) noteUnshown(el, press, "short"); return; }
+    pingNavigated(true);
+  }
+
   // Everything the one-shot hook needs to be safe, decided without a single await.
-  function hookableNow(el) {
+  // press: a pointer press asks. An element that passes every check but has not shown its media
+  // is noted for its second look.
+  function hookableNow(el, press) {
+    const note = awaited.get(el);
+    awaited.delete(el);
     const a = assess(el);
     if (!a.safe) return false;
     if (a.reason === "same-origin" && !chainOkNow(el.currentSrc || el.src || "")) return false;
-    return true;
+    const why = unshown(el);
+    if (why) noteUnshown(el, !!press || !!(note && note.press), why);
+    return !why;
   }
 
   // Ceiling on IN-PAGE hook minting, over the parked graphs that are not dormant: those whose
@@ -1275,11 +1416,12 @@
   }
 
   // The worker pre-arms this frame while its restore is still WAITING for the page's player: the
-  // level is known, the element is not there yet. Armed, the in-page paths take the player the
-  // instant it starts (the 'play' listener below), instead of a probe cadence later - on a tab
-  // turned down, the difference between a silent start and a moment of full volume. The context
-  // is proven here, once per document: where the autoplay policy refuses it, the first gesture
-  // retries through the worker as usual, and the ordinary path serves everything else.
+  // level is known, the element is not there yet. Armed, the in-page paths take the player before
+  // it sounds (at its play event, or at its loadedmetadata where it starts without metadata),
+  // instead of a probe cadence later: on a tab turned down, the difference between a silent
+  // start and a moment of full volume. The context is proven here, once per document: where the
+  // autoplay policy refuses it, the first gesture retries through the worker as usual, and the
+  // ordinary path serves everything else.
   let armCtxTried = false;
   // Armed by 'arm', not by an engage: only then is a hook this frame takes news to the worker.
   // Cleared by the next engage (the worker tracks the frame from there) and by stop().
@@ -1318,11 +1460,11 @@
   // (injection waits for the load event), or a feed's clip that starts while the worker's pass
   // injects. That play found nothing armed, and no second play follows. So once the context runs,
   // a frame whose hook does not sound takes the hookable element that sounds right now (playing,
-  // or started and still loading), the one select.js picks among such elements, the way autoHook
-  // takes a play: with its budget, its no-steal rule and the 'hooked' report. That runs once this
-  // command is done (autoHook refuses while one runs), in a microtask, since a busy page can hold
-  // a task back for a long time. A refusal sends no ping: the pass that armed the frame probes
-  // next anyway.
+  // or started and still loading, which is taken once its metadata is there), the one select.js
+  // picks among such elements, the way autoHook takes a play: with its budget, its no-steal rule
+  // and the 'hooked' report. That runs once this command is done (autoHook refuses while one
+  // runs), in a microtask, since a busy page can hold a task back for a long time. A refusal sends
+  // no ping: the pass that armed the frame probes next anyway.
   function takeSounding() {
     if (S.engaged && S.el && S.el.isConnected && soundingNow(S.el)) return;
     const els = mediaElements().filter(soundingNow);
@@ -1340,7 +1482,9 @@
     if (!hotCtx || hotCtx.state !== "running") return;
     const el = mediaUnderPointer(e);
     if (!el || el === S.el) return; // already ours → the gain node is applying it already
-    if (!hookableNow(el)) return;
+    // A player with preload="none" under the pointer has no metadata yet, and the click's own
+    // handler can put other media into it. It is noted, and its loadedmetadata takes it.
+    if (!hookableNow(el, true)) return;
     adopt(el);
   }
 
@@ -1371,7 +1515,7 @@
       if (cur !== el && hookableNow(el)) noteRefused(el);
       return false;
     }
-    if (!hookableNow(el)) return false;
+    if (!hookableNow(el)) return waitsToShow(el);
     const now = performance.now();
     if (now > autoHookReset) { autoHookBudget = 12; autoHookReset = now + AUTO_HOOK_WINDOW; }
     if (autoHookBudget <= 0) return false;
@@ -1415,6 +1559,38 @@
   // A same-origin pick needs the redirect check before its one-shot hook, unless a hook on it
   // exists already: held, or parked.
   const needsChainCheck = (d) => d.reason === "same-origin" && !d.held && !retired.some((g) => g.el === d.el);
+
+  // A running context for the hook that follows a pick without metadata (see engage), proven
+  // while that media loads: with a proven context nothing is awaited between the metadata and the
+  // hook. Measured on a file that gets its metadata after an engage has looked at it (2026-11-22,
+  // Chrome 157, 5 starts each): the hook lands 1 ms after loadedmetadata, and 20 to 24 ms after
+  // it where the context is made only then. One proof at a time, and none where a proven
+  // context runs: a slider drag is a stream of engages, and each context that is made stays
+  // open. The engage waits for the proof: two waits of 150 ms where the context does not run at
+  // once, and a context that does not run by then is closed. A busy main thread holds those
+  // waits back with the context (measured 2026-12-12, Chrome 157, tasks of 350 ms: the engage
+  // answers after 362 to 371 ms, and the context runs by then).
+  let warming = null; // the proof in flight, which the engage that asked for it awaits
+  function warmCtx() {
+    if (warming || (hotCtx && hotCtx.state === "running")) return;
+    warming = (async () => {
+      let ctx;
+      try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return; }
+      await Promise.race([ctx.resume().catch(() => {}), new Promise((r) => setTimeout(r, 150))]);
+      if (ctx.state !== "running") await new Promise((r) => setTimeout(r, 150));
+      // A command may have proven a context of its own meanwhile, and that one has graphs on it.
+      if (ctx.state === "running" && !(hotCtx && hotCtx.state === "running")) hotCtx = ctx;
+      else { try { ctx.close(); } catch (_) {} }
+    })().then(() => { warming = null; });
+  }
+  // The refusal for a pick the short rule holds back, and for one that lost its metadata while
+  // the engage ran. The element is noted: when it shows its media, this frame takes it where it
+  // is armed and pings the worker where it is not, so a pass follows.
+  function refuseUnshown(el, why) {
+    const note = awaited.get(el);
+    noteUnshown(el, !!(note && note.press), why);
+    return { ok: false, reason: "unshown" };
+  }
 
   async function engage(gain, useLimiter, since) {
     S.useLimiter = useLimiter !== false;
@@ -1464,6 +1640,41 @@
     // over the content player). Every answer says so. A restore pass keeps it, and the content
     // gets the level when the ad ends. A user action tries capture instead (background.js setGain).
     const standIn = c.loud ? { standIn: true, loud: c.loud.reason } : {};
+    // A fresh hook goes only to media that has shown itself (see unshown), decided before anything
+    // is torn down. A pick without metadata, started or idle, gets no hook and is not waited for:
+    // it is noted, a context is proven for it (see warmCtx), and the answer is ok without a hook
+    // (waits), with the level set on a hook this frame holds. That answer is given only where a
+    // context runs. It arms this frame, so the second look takes the element at its
+    // loadedmetadata, before it sounds, and no command is in flight while the media loads: a
+    // press on another player of the page is taken, and a release is answered at once. Measured
+    // against an engage that waits 1.5 s for the metadata and then refuses (2026-11-23, Chrome
+    // 157): in a sub-frame, which no pass arms, metadata that arrives between two such engages
+    // plays up to 723 ms at the site's own level, and a click on a second player beside such a
+    // wait up to 1241 ms. With this answer both are hooked before they play.
+    // Where no context runs (a document without user activation), the answer is the refusal of
+    // the hooking path, suspended, with the gesture retry armed: the worker goes to capture on a
+    // user action and keeps no element record on a pass. A hook this frame holds gets no level
+    // on that answer, since the worker stops the frame. Measured with the autoplay policy as
+    // users have it, the level set before the first click on a player with preload="none"
+    // (2026-12-12, Chrome 157 and 156, capture stubbed): answered ok, no capture runs and a
+    // sub-frame start plays 220 to 394 ms with neither hook nor capture. Answered suspended, the
+    // capture carries the start.
+    // The worker records element mode on the waits answer, so until the hook lands at the
+    // loadedmetadata the popup reads Fullscreen mode for a tab whose pick has no hook: an idle
+    // player with preload="none" until it starts, and a stream that never loads.
+    // A short clip is refused. A restore pass keeps waiting on that answer and a user action goes
+    // to capture (background.js), which reaches media no hook should take.
+    const hidden = unshown(el);
+    if (hidden === "wait") {
+      const note = awaited.get(el);
+      noteUnshown(el, !!(note && note.press), hidden);
+      warmCtx();
+      if (warming) await warming;
+      if (!(hotCtx && hotCtx.state === "running")) { armGestureRetry(); return { ok: false, reason: "suspended" }; }
+      if (S.engaged && S.ctx) setLevel(S, gain, S.useLimiter);
+      return { ok: true, engaged: false, waits: true, ...standIn };
+    }
+    if (hidden) return refuseUnshown(el, hidden);
 
     if (S.engaged && S.ctx) {
       if (el === S.el) {
@@ -1539,11 +1750,15 @@
     // late joiner re-arms the redirect probe's deadline) plus the resume wait, so several
     // seconds, and a player may rotate its src meanwhile (ad stitching). The one-shot hook lands
     // on the ELEMENT, so it must still show exactly what was assessed - otherwise refuse; the
-    // next engage re-gates the new src.
+    // next engage re-gates the new src. The same goes for media that has not shown itself: a clip
+    // the page loads again during those awaits is checked here, with no await left before the
+    // hook.
     const a2 = assess(el);
-    if (!a2.safe || (el.currentSrc || el.src || "") !== probedSrc) {
+    const changed = !a2.safe || (el.currentSrc || el.src || "") !== probedSrc;
+    const hidden2 = changed ? "" : unshown(el);
+    if (changed || hidden2) {
       if (freshCtx) { try { ctx.close(); } catch (_) {} } // a shared context still has graphs on it
-      return { ok: false, reason: "src-changed" };
+      return changed ? { ok: false, reason: "src-changed" } : refuseUnshown(el, hidden2);
     }
 
     let src;

@@ -86,6 +86,7 @@ You can always install straight from source, no store needed (requires Chrome 11
 - **Feeds that mix clips** (Reddit, 9GAG) serve some clips from servers that do not allow adjusting them in the page. Once you have opened the popup in that tab, it stays in capture mode (fullscreen unavailable) while such clips keep coming and for a few minutes after the last one.
 - **An ad the extension cannot adjust in the page:** moving the slider or opening the popup while it plays switches the tab to capture mode.
 - **TikTok:** the site's own loudness balancing between clips is off in a tab the extension adjusts.
+- **Clips shorter than 1.5 seconds** that do not loop (a notification tone, a short effect) are not adjusted in the page and play at the site's own level. In capture mode they follow your level like everything else in the tab, and a page that plays nothing else uses capture mode once you move the slider.
 - **Players inside closed web components** cannot be reached in the page. They use capture mode, unless the page also holds media the extension adjusts in the page: then they play at the site's own level.
 - **A player inside a frame at a `javascript:` address** that the page fills without writing a document is not reachable in the page and uses capture mode.
 - **Loud, hot-mastered tracks** stop getting louder past ~2× with the limiter on. That is the limiter protecting your ears and headphones, not a bug. The upper range is headroom for quiet sources (a low podcast, an old upload). Turn the limiter off for raw gain.

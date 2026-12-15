@@ -642,6 +642,15 @@ async function setGain(tabId, gain, useLimiter) {
     // (an ad frame over a top-frame player) is not visible to the frame's own rule: its engage
     // answers without standIn, and a slider move there keeps element mode.
     if (res && res.ok && res.standIn) return await applyCaptureOrPause(tabId, gain, useLimiter, false);
+    // A pick without metadata got no hook, and its frame waits for it (content.js engage, waits).
+    // Beside a live capture that answer moves nothing (see restoreAfterLoad): the capture keeps
+    // the tab and takes the new level, with the flags of the mode a pass in flight started from,
+    // and its stop to every frame disarms the frame again.
+    if (res && res.ok && res.waits && (await captureHolds(tabId))) {
+      const p = restoring.get(tabId);
+      const pm = p && typeof p === "object" ? p : null;
+      return await applyCaptureOrPause(tabId, gain, useLimiter, !!(pm && pm.conflict), !!(pm && pm.stale));
+    }
     if (res && res.ok) {
       // The tab may have been in CAPTURE mode before this probe picked element (a hookable player
       // appeared after a "next episode" swap): never leave the offscreen graph applying its gain
@@ -1038,9 +1047,11 @@ async function restoreAfterLoad(tabId, gain, useLimiter, prior) {
           return;
         }
       }
-      // The element record is written only after the engage has taken the player. A refused
-      // engage leaves no record, so the end of the pass and a waiting popup never read element
-      // mode for a tab whose audio nothing adjusts.
+      // The element record is written only after the engage has taken the player, or has
+      // answered that its frame waits for the metadata of its pick with a context that runs
+      // (waits). A refused engage leaves no record, so the end of the pass and a waiting popup
+      // read element mode only for a tab whose frame holds the level or takes its player at the
+      // loadedmetadata.
       // The probe may have picked a DIFFERENT frame than before the swap: park the previous
       // frame's hook (if it survived) so it can't stay hot alongside the new one.
       if (prior && prior.mode === "element" && prior.frameId != null && prior.frameId !== info.frameId)
@@ -1056,6 +1067,23 @@ async function restoreAfterLoad(tabId, gain, useLimiter, prior) {
       g = await sget(TABGAIN(tabId));
       if (!isActiveGain(g)) { await clearMode(tabId); return; }
       const res = await engageFrame(tabId, info.frameId, { cmd: "engage", gain: g, useLimiter });
+      // A pick without metadata got no hook, and its frame waits for it (content.js engage, waits).
+      // Beside a live capture that answer changes nothing. What the element gets can be media no
+      // hook may take, and element mode would stop the capture that reaches it. Measured on a
+      // player that plays an unlock clip from a slow server before media from another origin, two
+      // minutes after that media was last heard (2026-11-23, Chrome 157, capture stubbed): taken
+      // as element mode, the answer stops the capture, and the media plays 605 to 658 ms at the
+      // site's own level until a pass starts the capture again. So the capture keeps the tab and
+      // gets its record back, and the frame is stopped again, since nothing is armed beside a live
+      // capture. The frame has noted the element: when it shows media a hook may take, the
+      // frame's ping brings the pass that moves the tab to element mode. A release meanwhile has
+      // stopped the capture and cleared the mode, and the record must not come back after it.
+      if (res && res.ok && res.waits && (await captureHolds(tabId))) {
+        await toFrame(tabId, info.frameId, { cmd: "stop" });
+        if (prior && prior.mode === "capture" && !(await getMode(tabId))) await setMode(tabId, prior);
+        if (!isActiveGain(await sget(TABGAIN(tabId)))) await clearMode(tabId);
+        return;
+      }
       if (res && res.ok) {
         await setMode(tabId, { mode: "element", frameId: info.frameId });
         // Same as setGain: a prior CAPTURE graph must not keep boosting under the new hook
@@ -1096,8 +1124,9 @@ async function restoreAfterLoad(tabId, gain, useLimiter, prior) {
         if (await passCapture(g, false, false, [prior && prior.frameId, info.frameId])) await reverifyGain(tabId, g, useLimiter, false);
         return;
       }
-      // 'suspended' (low-MEI: won't run without a gesture) can't improve by retrying. Clear the
-      // stale element mode so a popup reopen re-probes; don't fall back to capture. Broadcast a
+      // 'suspended' (low-MEI: won't run without a gesture) can't improve by retrying. A frame
+      // that cannot run a context answers so for a pick with metadata and for one without.
+      // Clear the stale element mode so a popup reopen probes again. No capture here. Broadcast a
       // stop FIRST: dropping the mode record also drops the frameId, so this is the last moment
       // the worker can disarm a frame that an earlier engage armed - an armed frame it no longer
       // tracks would keep self-hooking new elements at a level the slider no longer controls.
@@ -1109,6 +1138,8 @@ async function restoreAfterLoad(tabId, gain, useLimiter, prior) {
         return;
       }
       // "no element yet / player still initializing" → keep waiting.
+      // A clip the frame holds back as short ('unshown', content.js) waits here as well: the media
+      // that follows it can be one a hook may take.
       await armTop();
     } else if (priorCapture || info.certain) {
       // No hookable element and this tab genuinely needs capture - it did before, or the page's
